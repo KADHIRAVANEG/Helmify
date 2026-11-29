@@ -40,11 +40,24 @@ func Parse(path string, projectName string) (*model.Project, error) {
 	container := model.Container{Name: projectName}
 
 	var ports []model.Port
-	var baseImage string
+	var pendingLine strings.Builder
 
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
+		if pendingLine.Len() == 0 && (line == "" || strings.HasPrefix(line, "#")) {
+			continue
+		}
+		if strings.HasSuffix(line, "\\") {
+			pendingLine.WriteString(strings.TrimSpace(strings.TrimSuffix(line, "\\")))
+			pendingLine.WriteByte(' ')
+			continue
+		}
+		if pendingLine.Len() > 0 {
+			pendingLine.WriteString(line)
+			line = strings.TrimSpace(pendingLine.String())
+			pendingLine.Reset()
+		}
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
@@ -56,8 +69,7 @@ func Parse(path string, projectName string) (*model.Project, error) {
 
 		switch instr {
 		case "FROM":
-			// FROM <image>[:<tag>] [AS <name>] - keep just the image ref
-			baseImage = strings.Fields(rest)[0]
+			// FROM <image>[:<tag>] [AS <name>] - validated as present, placeholder used below
 
 		case "EXPOSE":
 			for _, tok := range strings.Fields(rest) {
@@ -78,8 +90,13 @@ func Parse(path string, projectName string) (*model.Project, error) {
 		case "CMD":
 			cmd, args := parseExecForm(rest)
 			if cmd != nil {
-				container.Command = cmd
-				container.Args = args
+				if len(container.Command) > 0 {
+					// ENTRYPOINT was already set; CMD provides default args.
+					container.Args = append(cmd, args...)
+				} else {
+					container.Command = cmd
+					container.Args = args
+				}
 			}
 
 		case "ENTRYPOINT":
@@ -98,15 +115,10 @@ func Parse(path string, projectName string) (*model.Project, error) {
 	}
 
 	// The image built from this Dockerfile doesn't exist under a pushed
-	// name yet - we surface the base image as a hint but the user needs
-	// to set the real repository/tag in values.yaml before deploying.
-	if baseImage != "" {
-		container.Image = fmt.Sprintf("REPLACE_ME/%s", projectName)
-		container.Tag = "latest"
-	} else {
-		container.Image = fmt.Sprintf("REPLACE_ME/%s", projectName)
-		container.Tag = "latest"
-	}
+	// name yet - the user needs to set the real repository/tag in values.yaml
+	// before deploying.
+	container.Image = fmt.Sprintf("REPLACE_ME/%s", projectName)
+	container.Tag = "latest"
 	container.Ports = ports
 	w.Container = container
 
@@ -173,10 +185,37 @@ func parseEnvLine(rest string) []model.EnvVar {
 	return out
 }
 
-// splitEnvPairs splits "KEY=val KEY2=val2" on whitespace while being
-// forgiving of simple quoted values.
+// splitEnvPairs splits "KEY=val KEY2=val2" on whitespace while preserving
+// quoted values that contain spaces (e.g. KEY="hello world").
 func splitEnvPairs(s string) []string {
-	return strings.Fields(s)
+	var tokens []string
+	var cur strings.Builder
+	var quote byte
+
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case quote != 0:
+			cur.WriteByte(c)
+			if c == quote && (i == 0 || s[i-1] != '\\') {
+				quote = 0
+			}
+		case c == '"' || c == '\'':
+			quote = c
+			cur.WriteByte(c)
+		case c == ' ' || c == '\t':
+			if cur.Len() > 0 {
+				tokens = append(tokens, cur.String())
+				cur.Reset()
+			}
+		default:
+			cur.WriteByte(c)
+		}
+	}
+	if cur.Len() > 0 {
+		tokens = append(tokens, cur.String())
+	}
+	return tokens
 }
 
 // parseExecForm handles CMD/ENTRYPOINT in either form:

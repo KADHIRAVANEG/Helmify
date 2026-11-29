@@ -44,6 +44,10 @@ var generateCmd = &cobra.Command{
 		if chartName == "" {
 			chartName = filepath.Base(strings.TrimRight(input, "/"))
 		}
+		chartName = model.SanitizeName(chartName)
+		if chartName == "" {
+			chartName = "app"
+		}
 
 		var proj *model.Project
 
@@ -56,7 +60,7 @@ var generateCmd = &cobra.Command{
 		case isComposeFile(input):
 			if name == "" {
 				abs, _ := filepath.Abs(input)
-				chartName = filepath.Base(filepath.Dir(abs))
+				chartName = model.SanitizeName(filepath.Base(filepath.Dir(abs)))
 			}
 			proj, err = composeparser.Parse(input, chartName)
 			if err != nil {
@@ -65,7 +69,7 @@ var generateCmd = &cobra.Command{
 		case isDockerfile(input):
 			if name == "" {
 				abs, _ := filepath.Abs(input)
-				chartName = filepath.Base(filepath.Dir(abs))
+				chartName = model.SanitizeName(filepath.Base(filepath.Dir(abs)))
 			}
 			proj, err = dockerfileparser.Parse(input, chartName)
 			if err != nil {

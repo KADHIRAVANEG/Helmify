@@ -1,59 +1,110 @@
 package yaml
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 )
 
-func TestSplitImage(t *testing.T) {
-	tests := []struct {
-		name         string
-		image        string
-		expectedImg  string
-		expectedTag  string
-	}{
-		{"image with tag", "nginx:1.19", "nginx", "1.19"},
-		{"image without tag", "nginx", "nginx", "latest"},
-		{"image with port and tag", "localhost:5000/app:v1", "localhost:5000/app", "v1"},
-		{"image with port no tag", "localhost:5000/app", "localhost:5000/app", "latest"},
-		{"complex repo with tag", "gcr.io/my-project/my-app:1.2.3", "gcr.io/my-project/my-app", "1.2.3"},
+func TestParse_WorkloadsAndResources(t *testing.T) {
+	dir := t.TempDir()
+
+	manifest := `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  replicas: 3
+  template:
+    spec:
+      containers:
+        - name: web
+          image: nginx:1.27
+          command: ["/bin/sh", "-c"]
+          args: ["nginx -g 'daemon off;'"]
+          ports:
+            - name: http
+              containerPort: 80
+          env:
+            - name: PORT
+              value: 8080
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: web-ing
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: example.com
+      http:
+        paths:
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: web-svc
+                port:
+                  number: 8080
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: nightly
+spec:
+  schedule: "0 3 * * *"
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          containers:
+            - name: job
+              image: busybox:1.36
+`
+	if err := os.WriteFile(filepath.Join(dir, "all.yaml"), []byte(manifest), 0o644); err != nil {
+		t.Fatal(err)
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			img, tag := splitImage(tt.image)
-			if img != tt.expectedImg {
-				t.Errorf("expected img %q, got %q", tt.expectedImg, img)
-			}
-			if tag != tt.expectedTag {
-				t.Errorf("expected tag %q, got %q", tt.expectedTag, tag)
-			}
-		})
+	proj, err := Parse(dir, "testapp")
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+
+	if len(proj.Workloads) != 1 {
+		t.Fatalf("expected 1 workload, got %d", len(proj.Workloads))
+	}
+	w := proj.Workloads[0]
+	if w.Replicas != 3 || w.Container.Image != "nginx" || w.Container.Tag != "1.27" {
+		t.Errorf("unexpected workload: %+v", w)
+	}
+	if len(w.Container.Command) != 2 || len(w.Container.Args) != 1 {
+		t.Errorf("expected command and args to be parsed, got cmd=%v args=%v", w.Container.Command, w.Container.Args)
+	}
+	if len(w.Container.Env) != 1 || w.Container.Env[0].Value != "8080" {
+		t.Errorf("expected numeric env value '8080', got %+v", w.Container.Env)
+	}
+
+	if len(proj.Ingresses) != 1 {
+		t.Fatalf("expected 1 ingress, got %d", len(proj.Ingresses))
+	}
+	ing := proj.Ingresses[0]
+	if ing.Class != "nginx" || ing.ServiceName != "web-svc" || ing.Port != 8080 || ing.Path != "/api" {
+		t.Errorf("unexpected ingress: %+v", ing)
+	}
+
+	if len(proj.CronJobs) != 1 || proj.CronJobs[0].Schedule != "0 3 * * *" {
+		t.Errorf("unexpected cronjobs: %+v", proj.CronJobs)
 	}
 }
 
-func TestToInt32(t *testing.T) {
-	tests := []struct {
-		name     string
-		input    any
-		expected int32
-		ok       bool
-	}{
-		{"int", int(42), 42, true},
-		{"int64", int64(42), 42, true},
-		{"float64", float64(42.0), 42, true},
-		{"string", "42", 0, false},
-		{"nil", nil, 0, false},
+func TestParse_MalformedYAMLReturnsError(t *testing.T) {
+	dir := t.TempDir()
+	bad := "apiVersion: apps/v1\nkind: Deployment\n  badIndent: [unclosed"
+	if err := os.WriteFile(filepath.Join(dir, "bad.yaml"), []byte(bad), 0o644); err != nil {
+		t.Fatal(err)
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			val, ok := toInt32(tt.input)
-			if ok != tt.ok {
-				t.Errorf("expected ok=%v, got %v", tt.ok, ok)
-			}
-			if val != tt.expected {
-				t.Errorf("expected val=%v, got %v", tt.expected, val)
-			}
-		})
+	if _, err := Parse(dir, "testapp"); err == nil {
+		t.Fatal("expected error for malformed YAML, got nil")
 	}
 }

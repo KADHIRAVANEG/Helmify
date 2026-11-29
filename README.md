@@ -99,10 +99,13 @@ helmify generate --input ./manifests/ --output ./chart --secure --lint
 | `--name` | Chart name (defaults to the input's directory name) |
 | `--secure` | Apply CIS-aligned hardening (`securityContext`, `NetworkPolicy`, etc.) |
 | `--lint` | Run `helm lint` on the generated chart automatically (requires `helm` on PATH) |
+| `--rbac` | Generate `ServiceAccount`, `Role`, and `RoleBinding` manifests |
+| `--argocd` | Generate an ArgoCD `Application` manifest alongside the chart |
+| `--flux` | Generate a Flux `HelmRelease` manifest alongside the chart |
 
 ### Input-specific notes
 
-- **YAML manifests**: reads every `*.yaml`/`*.yml` in the input directory; supports `Deployment`, `StatefulSet`, `Service`, `ConfigMap`, `Ingress`.
+- **YAML manifests**: reads every `*.yaml`/`*.yml` in the input directory; supports `Deployment`, `StatefulSet`, `DaemonSet`, `CronJob`, `Service`, `ConfigMap`, `Ingress`.
 - **docker-compose**: each service becomes a Workload; `deploy.replicas` and `deploy.resources` (limits/reservations) are mapped to Kubernetes replica counts and resource requests/limits; published ports become a `Service`.
 - **Dockerfile**: since no built image exists yet, the generated `values.yaml` uses a `REPLACE_ME/<name>` placeholder repository — edit it before deploying. A `Service` is only generated if the Dockerfile declares `EXPOSE`.
 
@@ -171,7 +174,7 @@ make clean      # remove build artifacts and generated example output
 ### Kubernetes Feature Expansion
 - [x] Support for `DaemonSet`
 - [x] Support for `CronJob`
-- [ ] Multi-container Pod support & sidecar injection
+- [x] Multi-container Pod support & sidecar injection
 - [x] RBAC generation (`ServiceAccount`, `Role`, `RoleBinding`)
 - [ ] Cloud-native IAM annotations (`--aws`, `--gcp`, `--azure`)
 
@@ -186,4 +189,4 @@ make clean      # remove build artifacts and generated example output
 
 ## License
 
-TBD
+[MIT](LICENSE)

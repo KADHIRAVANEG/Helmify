@@ -45,6 +45,7 @@ type Workload struct {
 	Replicas  int32
 	Labels    map[string]string
 	Container Container
+	Sidecars  []Container
 }
 
 // Service represents a k8s Service to expose a Workload.
@@ -64,11 +65,12 @@ type ConfigMap struct {
 
 // Ingress represents a minimal Ingress definition.
 type Ingress struct {
-	Name  string
-	Host  string
-	Path  string
-	Port  int32
-	Class string
+	Name        string
+	Host        string
+	Path        string
+	Port        int32
+	ServiceName string
+	Class       string
 }
 
 // CronJob represents a scheduled Kubernetes batch job.
@@ -76,6 +78,7 @@ type CronJob struct {
 	Name      string
 	Schedule  string
 	Container Container
+	Sidecars  []Container
 }
 
 // Project is the full intermediate model for one input source.

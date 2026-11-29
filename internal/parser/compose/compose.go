@@ -6,6 +6,7 @@ package compose
 import (
 	"fmt"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -20,20 +21,20 @@ type rawCompose struct {
 }
 
 type rawService struct {
-	Image       string   `yaml:"image"`
-	Ports       []any    `yaml:"ports"` // can be "8080:80" strings or maps
-	Environment any      `yaml:"environment"` // can be a map OR a list of "KEY=VALUE" strings
-	Command     any      `yaml:"command"`     // string or list
+	Image       string    `yaml:"image"`
+	Ports       []any     `yaml:"ports"`       // can be "8080:80" strings or maps
+	Environment any       `yaml:"environment"` // can be a map OR a list of "KEY=VALUE" strings
+	Command     any       `yaml:"command"`     // string or list
 	Deploy      rawDeploy `yaml:"deploy"`
 }
 
 type rawDeploy struct {
-	Replicas  int              `yaml:"replicas"`
+	Replicas  int                `yaml:"replicas"`
 	Resources rawDeployResources `yaml:"resources"`
 }
 
 type rawDeployResources struct {
-	Limits   rawResourceSpec `yaml:"limits"`
+	Limits       rawResourceSpec `yaml:"limits"`
 	Reservations rawResourceSpec `yaml:"reservations"`
 }
 
@@ -61,19 +62,27 @@ func Parse(composePath string, projectName string) (*model.Project, error) {
 
 	proj := &model.Project{Name: projectName}
 
-	for name, svc := range rc.Services {
+	serviceNames := make([]string, 0, len(rc.Services))
+	for name := range rc.Services {
+		serviceNames = append(serviceNames, name)
+	}
+	sort.Strings(serviceNames)
+
+	for _, name := range serviceNames {
+		svc := rc.Services[name]
+		sanitized := model.SanitizeName(name)
 		w := model.Workload{
 			Kind:     "Deployment",
-			Name:     sanitizeName(name),
+			Name:     sanitized,
 			Replicas: 1,
 		}
 		if svc.Deploy.Replicas > 0 {
 			w.Replicas = int32(svc.Deploy.Replicas)
 		}
 
-		image, tag := splitImage(svc.Image)
+		image, tag := model.SplitImage(svc.Image)
 		container := model.Container{
-			Name:  sanitizeName(name),
+			Name:  sanitized,
 			Image: image,
 			Tag:   tag,
 		}
@@ -82,9 +91,8 @@ func Parse(composePath string, projectName string) (*model.Project, error) {
 		container.Command, container.Args = parseCommand(svc.Command)
 		container.Resources = parseResources(svc.Deploy.Resources)
 
-		var svcPorts []model.Port
 		for _, p := range svc.Ports {
-			containerPort, hostPort, ok := parsePort(p)
+			containerPort, _, ok := parsePort(p)
 			if !ok {
 				continue
 			}
@@ -93,7 +101,6 @@ func Parse(composePath string, projectName string) (*model.Project, error) {
 				ContainerPort: containerPort,
 				Protocol:      "TCP",
 			})
-			svcPorts = append(svcPorts, model.Port{ContainerPort: hostPort})
 		}
 
 		w.Container = container
@@ -103,7 +110,7 @@ func Parse(composePath string, projectName string) (*model.Project, error) {
 		// mirrors how compose's "ports:" implies reachability.
 		if len(container.Ports) > 0 {
 			proj.Services = append(proj.Services, model.Service{
-				Name:       sanitizeName(name),
+				Name:       sanitized,
 				Type:       "ClusterIP",
 				Port:       container.Ports[0].ContainerPort,
 				TargetPort: container.Ports[0].ContainerPort,
@@ -118,6 +125,7 @@ func Parse(composePath string, projectName string) (*model.Project, error) {
 // parsePort handles both compose port shapes:
 //   - "8080:80" / "80" (string, "host:container" or just "container")
 //   - {target: 80, published: 8080} (map form)
+//
 // Returns (containerPort, hostPort, ok).
 func parsePort(p any) (int32, int32, bool) {
 	switch v := p.(type) {
@@ -137,8 +145,8 @@ func parsePort(p any) (int32, int32, bool) {
 			}
 		}
 	case map[string]any:
-		target, _ := toInt(v["target"])
-		published, _ := toInt(v["published"])
+		target, _ := model.ToInt(v["target"])
+		published, _ := model.ToInt(v["published"])
 		if published == 0 {
 			published = target
 		}
@@ -156,8 +164,13 @@ func parseEnvironment(env any) []model.EnvVar {
 	var out []model.EnvVar
 	switch v := env.(type) {
 	case map[string]any:
-		for k, val := range v {
-			out = append(out, model.EnvVar{Name: k, Value: fmt.Sprintf("%v", val)})
+		keys := make([]string, 0, len(v))
+		for k := range v {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			out = append(out, model.EnvVar{Name: k, Value: fmt.Sprintf("%v", v[k])})
 		}
 	case []any:
 		for _, item := range v {
@@ -219,30 +232,4 @@ func cpuToK8s(cpus string) string {
 		return cpus
 	}
 	return fmt.Sprintf("%dm", int(f*1000))
-}
-
-func splitImage(image string) (string, string) {
-	idx := strings.LastIndex(image, ":")
-	slashIdx := strings.LastIndex(image, "/")
-	if idx == -1 || idx < slashIdx {
-		return image, "latest"
-	}
-	return image[:idx], image[idx+1:]
-}
-
-func sanitizeName(name string) string {
-	return strings.ToLower(strings.ReplaceAll(name, "_", "-"))
-}
-
-func toInt(v any) (int, bool) {
-	switch n := v.(type) {
-	case int:
-		return n, true
-	case int64:
-		return int(n), true
-	case float64:
-		return int(n), true
-	default:
-		return 0, false
-	}
 }

@@ -15,7 +15,7 @@ import (
 // Options controls how the chart is generated.
 type Options struct {
 	OutputDir string
-	Secure    bool // when true, the hardening package is applied before writing
+	Secure    bool // when true, CIS-aligned security hardening is injected into templates
 	ArgoCD    bool // when true, generates ArgoCD Application manifest
 	Flux      bool // when true, generates Flux HelmRelease manifest
 	RBAC      bool // when true, generates ServiceAccount, Role, RoleBinding
@@ -28,6 +28,8 @@ type valuesView struct {
 
 // Generate writes a complete Helm chart for proj into opts.OutputDir.
 func Generate(proj *model.Project, opts Options) error {
+	sanitizeProject(proj)
+
 	dirs := []string{
 		opts.OutputDir,
 		filepath.Join(opts.OutputDir, "templates"),
@@ -81,12 +83,13 @@ func Generate(proj *model.Project, opts Options) error {
 	}
 
 	for _, w := range proj.Workloads {
-		fname := fmt.Sprintf("%s-%s.yaml", strings.ToLower(w.Kind), sanitize(w.Name))
+		w.Name = model.SanitizeName(w.Name)
+		fname := fmt.Sprintf("%s-%s.yaml", strings.ToLower(w.Kind), w.Name)
 		if err := writeFile(filepath.Join(opts.OutputDir, "templates", fname), workloadTemplate, workloadView{Project: proj, Workload: w, Secure: opts.Secure}); err != nil {
 			return err
 		}
 		if opts.Secure {
-			npFile := fmt.Sprintf("networkpolicy-%s.yaml", sanitize(w.Name))
+			npFile := fmt.Sprintf("networkpolicy-%s.yaml", w.Name)
 			if err := writeFile(filepath.Join(opts.OutputDir, "templates", npFile), networkPolicyTemplate, workloadView{Project: proj, Workload: w, Secure: opts.Secure}); err != nil {
 				return err
 			}
@@ -94,28 +97,32 @@ func Generate(proj *model.Project, opts Options) error {
 	}
 
 	for _, cj := range proj.CronJobs {
-		fname := fmt.Sprintf("cronjob-%s.yaml", sanitize(cj.Name))
+		cj.Name = model.SanitizeName(cj.Name)
+		fname := fmt.Sprintf("cronjob-%s.yaml", cj.Name)
 		if err := writeFile(filepath.Join(opts.OutputDir, "templates", fname), cronJobTemplate, cronJobView{Project: proj, CronJob: cj, Secure: opts.Secure}); err != nil {
 			return err
 		}
 	}
 
 	for _, s := range proj.Services {
-		fname := fmt.Sprintf("service-%s.yaml", sanitize(s.Name))
+		s.Name = model.SanitizeName(s.Name)
+		fname := fmt.Sprintf("service-%s.yaml", s.Name)
 		if err := writeFile(filepath.Join(opts.OutputDir, "templates", fname), serviceTemplate, serviceView{Project: proj, Service: s}); err != nil {
 			return err
 		}
 	}
 
 	for _, cm := range proj.ConfigMaps {
-		fname := fmt.Sprintf("configmap-%s.yaml", sanitize(cm.Name))
+		cm.Name = model.SanitizeName(cm.Name)
+		fname := fmt.Sprintf("configmap-%s.yaml", cm.Name)
 		if err := writeFile(filepath.Join(opts.OutputDir, "templates", fname), configMapTemplate, configMapView{Project: proj, ConfigMap: cm}); err != nil {
 			return err
 		}
 	}
 
 	for _, ing := range proj.Ingresses {
-		fname := fmt.Sprintf("ingress-%s.yaml", sanitize(ing.Name))
+		ing.Name = model.SanitizeName(ing.Name)
+		fname := fmt.Sprintf("ingress-%s.yaml", ing.Name)
 		if err := writeFile(filepath.Join(opts.OutputDir, "templates", fname), ingressTemplate, ingressView{Project: proj, Ingress: ing}); err != nil {
 			return err
 		}
@@ -151,8 +158,26 @@ type ingressView struct {
 	Ingress model.Ingress
 }
 
-func sanitize(name string) string {
-	return strings.ToLower(strings.ReplaceAll(name, "_", "-"))
+func sanitizeProject(proj *model.Project) {
+	if proj == nil {
+		return
+	}
+	proj.Name = model.SanitizeName(proj.Name)
+	for i := range proj.Workloads {
+		proj.Workloads[i].Name = model.SanitizeName(proj.Workloads[i].Name)
+	}
+	for i := range proj.CronJobs {
+		proj.CronJobs[i].Name = model.SanitizeName(proj.CronJobs[i].Name)
+	}
+	for i := range proj.Services {
+		proj.Services[i].Name = model.SanitizeName(proj.Services[i].Name)
+	}
+	for i := range proj.ConfigMaps {
+		proj.ConfigMaps[i].Name = model.SanitizeName(proj.ConfigMaps[i].Name)
+	}
+	for i := range proj.Ingresses {
+		proj.Ingresses[i].Name = model.SanitizeName(proj.Ingresses[i].Name)
+	}
 }
 
 func writeFile(path, tmplText string, data any) error {

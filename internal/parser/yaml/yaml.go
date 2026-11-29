@@ -3,7 +3,9 @@
 package yaml
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -69,11 +71,10 @@ func parseFile(path string, proj *model.Project) error {
 	for {
 		var doc rawDoc
 		if err := dec.Decode(&doc); err != nil {
-			if err.Error() == "EOF" {
+			if errors.Is(err, io.EOF) {
 				break
 			}
-			// Skip documents that don't decode cleanly (e.g. empty "---" separators)
-			break
+			return err
 		}
 		if doc.Kind == "" {
 			continue
@@ -120,6 +121,11 @@ func cronJobFromRaw(doc rawDoc) model.CronJob {
 	if len(containers) > 0 {
 		c, _ := containers[0].(map[string]any)
 		cj.Container = containerFromRaw(c)
+		for _, sc := range containers[1:] {
+			if sm, ok := sc.(map[string]any); ok {
+				cj.Sidecars = append(cj.Sidecars, containerFromRaw(sm))
+			}
+		}
 	}
 
 	return cj
@@ -134,7 +140,7 @@ func workloadFromRaw(doc rawDoc) model.Workload {
 	}
 
 	if r, ok := doc.Spec["replicas"]; ok {
-		if n, ok := toInt32(r); ok {
+		if n, ok := model.ToInt32(r); ok {
 			w.Replicas = n
 		}
 	}
@@ -146,6 +152,11 @@ func workloadFromRaw(doc rawDoc) model.Workload {
 	if len(containers) > 0 {
 		c, _ := containers[0].(map[string]any)
 		w.Container = containerFromRaw(c)
+		for _, sc := range containers[1:] {
+			if sm, ok := sc.(map[string]any); ok {
+				w.Sidecars = append(w.Sidecars, containerFromRaw(sm))
+			}
+		}
 	}
 
 	return w
@@ -158,9 +169,24 @@ func containerFromRaw(c map[string]any) model.Container {
 		cont.Name = name
 	}
 	if image, ok := c["image"].(string); ok {
-		img, tag := splitImage(image)
+		img, tag := model.SplitImage(image)
 		cont.Image = img
 		cont.Tag = tag
+	}
+
+	if cmdList, ok := c["command"].([]any); ok {
+		for _, item := range cmdList {
+			if s, ok := item.(string); ok {
+				cont.Command = append(cont.Command, s)
+			}
+		}
+	}
+	if argList, ok := c["args"].([]any); ok {
+		for _, item := range argList {
+			if s, ok := item.(string); ok {
+				cont.Args = append(cont.Args, s)
+			}
+		}
 	}
 
 	if envList, ok := c["env"].([]any); ok {
@@ -170,7 +196,10 @@ func containerFromRaw(c map[string]any) model.Container {
 				continue
 			}
 			name, _ := em["name"].(string)
-			value, _ := em["value"].(string)
+			var value string
+			if v, exists := em["value"]; exists && v != nil {
+				value = fmt.Sprintf("%v", v)
+			}
 			cont.Env = append(cont.Env, model.EnvVar{Name: name, Value: value})
 		}
 	}
@@ -185,7 +214,7 @@ func containerFromRaw(c map[string]any) model.Container {
 			if n, ok := pm["name"].(string); ok {
 				port.Name = n
 			}
-			if cp, ok := toInt32(pm["containerPort"]); ok {
+			if cp, ok := model.ToInt32(pm["containerPort"]); ok {
 				port.ContainerPort = cp
 			}
 			if proto, ok := pm["protocol"].(string); ok {
@@ -227,10 +256,10 @@ func serviceFromRaw(doc rawDoc) model.Service {
 	}
 	if portList, ok := doc.Spec["ports"].([]any); ok && len(portList) > 0 {
 		pm, _ := portList[0].(map[string]any)
-		if p, ok := toInt32(pm["port"]); ok {
+		if p, ok := model.ToInt32(pm["port"]); ok {
 			svc.Port = p
 		}
-		if tp, ok := toInt32(pm["targetPort"]); ok {
+		if tp, ok := model.ToInt32(pm["targetPort"]); ok {
 			svc.TargetPort = tp
 		}
 		if proto, ok := pm["protocol"].(string); ok {
@@ -244,6 +273,9 @@ func serviceFromRaw(doc rawDoc) model.Service {
 
 func ingressFromRaw(doc rawDoc) model.Ingress {
 	ing := model.Ingress{Name: doc.Metadata.Name}
+	if class, ok := doc.Spec["ingressClassName"].(string); ok {
+		ing.Class = class
+	}
 	if rules, ok := doc.Spec["rules"].([]any); ok && len(rules) > 0 {
 		rule, _ := rules[0].(map[string]any)
 		if host, ok := rule["host"].(string); ok {
@@ -255,36 +287,26 @@ func ingressFromRaw(doc rawDoc) model.Ingress {
 				if p, ok := pathMap["path"].(string); ok {
 					ing.Path = p
 				}
+				if backend, ok := pathMap["backend"].(map[string]any); ok {
+					if svc, ok := backend["service"].(map[string]any); ok {
+						if name, ok := svc["name"].(string); ok {
+							ing.ServiceName = name
+						}
+						if port, ok := svc["port"].(map[string]any); ok {
+							if num, ok := model.ToInt32(port["number"]); ok {
+								ing.Port = num
+							}
+						}
+					}
+				}
 			}
 		}
 	}
 	if ing.Path == "" {
 		ing.Path = "/"
 	}
+	if ing.Port == 0 {
+		ing.Port = 80
+	}
 	return ing
-}
-
-// splitImage splits "repo/image:tag" into ("repo/image", "tag").
-// Defaults tag to "latest" when none is present.
-func splitImage(image string) (string, string) {
-	idx := strings.LastIndex(image, ":")
-	// Guard against a colon that's part of a registry port, e.g. localhost:5000/app
-	slashIdx := strings.LastIndex(image, "/")
-	if idx == -1 || idx < slashIdx {
-		return image, "latest"
-	}
-	return image[:idx], image[idx+1:]
-}
-
-func toInt32(v any) (int32, bool) {
-	switch n := v.(type) {
-	case int:
-		return int32(n), true
-	case int64:
-		return int32(n), true
-	case float64:
-		return int32(n), true
-	default:
-		return 0, false
-	}
 }
