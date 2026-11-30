@@ -28,6 +28,18 @@ spec:
           env:
             - name: PORT
               value: 8080
+            - name: DB_PASS
+              valueFrom:
+                secretKeyRef:
+                  name: db-secret
+                  key: password
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: db-secret
+data:
+  password: c2VjcmV0
 ---
 apiVersion: networking.k8s.io/v1
 kind: Ingress
@@ -80,8 +92,8 @@ spec:
 	if len(w.Container.Command) != 2 || len(w.Container.Args) != 1 {
 		t.Errorf("expected command and args to be parsed, got cmd=%v args=%v", w.Container.Command, w.Container.Args)
 	}
-	if len(w.Container.Env) != 1 || w.Container.Env[0].Value != "8080" {
-		t.Errorf("expected numeric env value '8080', got %+v", w.Container.Env)
+	if len(w.Container.Env) != 2 || w.Container.Env[0].Value != "8080" || w.Container.Env[1].ValueFrom == nil {
+		t.Errorf("expected numeric env value '8080' and valueFrom, got %+v", w.Container.Env)
 	}
 
 	if len(proj.Ingresses) != 1 {

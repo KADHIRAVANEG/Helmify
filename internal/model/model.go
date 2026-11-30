@@ -6,8 +6,9 @@ package model
 
 // EnvVar is a single environment variable.
 type EnvVar struct {
-	Name  string
-	Value string
+	Name      string
+	Value     string
+	ValueFrom map[string]any
 }
 
 // Port is a single container port.

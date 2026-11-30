@@ -46,7 +46,7 @@ jobs:
             --input examples/yaml-input/manifests \
             --output /tmp/ci-yaml \
             --name ci-yaml-test \
-            --secure --rbac --argocd --flux --lint
+            --secure --rbac --argocd --flux --repo-url https://github.com/KADHIRAVANEG/Helmify.git --lint
           helm template ci-yaml /tmp/ci-yaml > /dev/null
 
           go run ./cmd/helmify generate \

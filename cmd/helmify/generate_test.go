@@ -15,6 +15,8 @@ func resetFlags() {
 	argocd = false
 	flux = false
 	rbac = false
+	repoURL = ""
+	namespace = "default"
 }
 
 func TestGenerateCmd_MissingInput(t *testing.T) {
@@ -36,6 +38,20 @@ func TestGenerateCmd_InvalidInputType(t *testing.T) {
 	rootCmd.SetArgs([]string{"generate", "--input", txt, "--output", filepath.Join(dir, "out")})
 	if err := rootCmd.Execute(); err == nil {
 		t.Fatal("expected error for unsupported --input file type, got nil")
+	}
+}
+
+func TestGenerateCmd_ArgoCDRequiresRepoURL(t *testing.T) {
+	resetFlags()
+	dir := t.TempDir()
+	df := filepath.Join(dir, "Dockerfile")
+	if err := os.WriteFile(df, []byte("FROM alpine:3.20\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	rootCmd.SetArgs([]string{"generate", "--input", df, "--output", filepath.Join(dir, "out"), "--argocd"})
+	if err := rootCmd.Execute(); err == nil {
+		t.Fatal("expected error when --argocd is set without --repo-url, got nil")
 	}
 }
 

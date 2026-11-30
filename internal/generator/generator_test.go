@@ -40,6 +40,9 @@ func TestGenerate_CronJobOnlyDoesNotPanic(t *testing.T) {
 	if !strings.Contains(cj, "command:") || !strings.Contains(cj, "args:") {
 		t.Errorf("expected command and args in cronjob template, got:\n%s", cj)
 	}
+	if _, err := os.Stat(filepath.Join(out, "templates", "networkpolicy-nightly-job.yaml")); err != nil {
+		t.Errorf("expected NetworkPolicy for CronJob when Secure=true: %v", err)
+	}
 }
 
 func TestGenerate_ServiceSelectorAndNetworkPolicy(t *testing.T) {
@@ -87,8 +90,18 @@ func TestGenerate_ServiceSelectorAndNetworkPolicy(t *testing.T) {
 		RBAC:      true,
 		ArgoCD:    true,
 		Flux:      true,
+		RepoURL:   "https://github.com/example/my-app.git",
+		Namespace: "prod",
 	}); err != nil {
 		t.Fatalf("Generate failed: %v", err)
+	}
+
+	argoBytes, err := os.ReadFile(filepath.Join(out, "argocd-application.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(argoBytes), "https://github.com/example/my-app.git") || !strings.Contains(string(argoBytes), "namespace: prod") {
+		t.Errorf("unexpected argocd manifest:\n%s", string(argoBytes))
 	}
 
 	svcBytes, err := os.ReadFile(filepath.Join(out, "templates", "service-api-server.yaml"))
@@ -124,6 +137,69 @@ func TestGenerate_ServiceSelectorAndNetworkPolicy(t *testing.T) {
 	dep := string(depBytes)
 	if !strings.Contains(dep, "mountPath: /tmp") || !strings.Contains(dep, "emptyDir:") {
 		t.Errorf("expected /tmp emptyDir mount in secure deployment template, got:\n%s", dep)
+	}
+	if !strings.Contains(dep, ".Values.security.runAsUser") || !strings.Contains(dep, ".Values.security.fsGroup") {
+		t.Errorf("expected configurable runAsUser/fsGroup in secure deployment template, got:\n%s", dep)
+	}
+}
+
+func TestGenerate_EscapesSpecialCharsAndValueFrom(t *testing.T) {
+	out := t.TempDir()
+	proj := &model.Project{
+		Name: "escape-test",
+		Workloads: []model.Workload{
+			{
+				Kind:     "Deployment",
+				Name:     "app",
+				Replicas: 1,
+				Container: model.Container{
+					Name:  "app",
+					Image: "nginx",
+					Tag:   "1.27",
+					Env: []model.EnvVar{
+						{Name: "QUOTED", Value: "say \"hello\"\nnextline"},
+						{Name: "DB_PASS", ValueFrom: map[string]any{
+							"secretKeyRef": map[string]any{
+								"name": "db-secret",
+								"key":  "password",
+							},
+						}},
+					},
+				},
+			},
+		},
+		ConfigMaps: []model.ConfigMap{
+			{
+				Name: "cfg",
+				Data: map[string]string{
+					"multi": "line1\nline2 \"quoted\"",
+				},
+			},
+		},
+	}
+
+	if err := Generate(proj, Options{OutputDir: out, Secure: true}); err != nil {
+		t.Fatalf("Generate failed: %v", err)
+	}
+
+	valsBytes, err := os.ReadFile(filepath.Join(out, "values.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	vals := string(valsBytes)
+	if !strings.Contains(vals, `say \"hello\"\nnextline`) {
+		t.Errorf("expected escaped env value in values.yaml, got:\n%s", vals)
+	}
+	if !strings.Contains(vals, "valueFrom:") || !strings.Contains(vals, "secretKeyRef:") {
+		t.Errorf("expected valueFrom in values.yaml, got:\n%s", vals)
+	}
+
+	cmBytes, err := os.ReadFile(filepath.Join(out, "templates", "configmap-cfg.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(cmBytes), `line1\nline2 \"quoted\"`) {
+		t.Errorf("expected escaped configmap value, got:\n%s", string(cmBytes))
 	}
 }
 

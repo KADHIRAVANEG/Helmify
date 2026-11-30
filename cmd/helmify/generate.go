@@ -1,11 +1,14 @@
 package main
 
 import (
+	"context"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/KADHIRAVANEG/helmify/internal/generator"
 	"github.com/KADHIRAVANEG/helmify/internal/model"
@@ -16,14 +19,16 @@ import (
 )
 
 var (
-	input  string
-	output string
-	name   string
-	secure bool
-	lint   bool
-	argocd bool
-	flux   bool
-	rbac   bool
+	input     string
+	output    string
+	name      string
+	secure    bool
+	lint      bool
+	argocd    bool
+	flux      bool
+	rbac      bool
+	repoURL   string
+	namespace string
 )
 
 var generateCmd = &cobra.Command{
@@ -79,12 +84,23 @@ var generateCmd = &cobra.Command{
 			return fmt.Errorf("--input must be a directory of YAML manifests, a docker-compose.yml file, or a Dockerfile")
 		}
 
+		if (argocd || flux) && repoURL == "" {
+			return fmt.Errorf("--repo-url is required when --argocd or --flux is enabled")
+		}
+		if repoURL != "" {
+			if err := validateRepoURL(repoURL); err != nil {
+				return err
+			}
+		}
+
 		if err := generator.Generate(proj, generator.Options{
 			OutputDir: output,
 			Secure:    secure,
 			ArgoCD:    argocd,
 			Flux:      flux,
 			RBAC:      rbac,
+			RepoURL:   repoURL,
+			Namespace: namespace,
 		}); err != nil {
 			return fmt.Errorf("generating chart: %w", err)
 		}
@@ -118,16 +134,43 @@ func init() {
 	generateCmd.Flags().BoolVar(&argocd, "argocd", false, "generate an ArgoCD Application manifest alongside the chart")
 	generateCmd.Flags().BoolVar(&flux, "flux", false, "generate a Flux HelmRelease manifest alongside the chart")
 	generateCmd.Flags().BoolVar(&rbac, "rbac", false, "generate ServiceAccount, Role, and RoleBinding manifests")
+	generateCmd.Flags().StringVar(&repoURL, "repo-url", "", "Git repository URL for --argocd / --flux manifests")
+	generateCmd.Flags().StringVar(&namespace, "namespace", "default", "target Kubernetes namespace for --argocd / --flux manifests")
+}
+
+func validateRepoURL(raw string) error {
+	if strings.HasPrefix(raw, "git@") {
+		if !strings.Contains(raw, ":") {
+			return fmt.Errorf("invalid --repo-url %q", raw)
+		}
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http" && u.Scheme != "ssh") || u.Host == "" {
+		return fmt.Errorf("invalid --repo-url %q: must be an https://, http://, ssh://, or git@ URL", raw)
+	}
+	return nil
 }
 
 func runHelmLint(chartDir string) error {
+	cleanDir := filepath.Clean(chartDir)
+	if cleanDir == "" || cleanDir == "/" || cleanDir == "." {
+		return fmt.Errorf("refusing to run helm lint on unsafe path %q", chartDir)
+	}
+	if _, err := os.Stat(filepath.Join(cleanDir, "Chart.yaml")); err != nil {
+		return fmt.Errorf("chart directory %q is missing Chart.yaml: %w", cleanDir, err)
+	}
+
 	if _, err := exec.LookPath("helm"); err != nil {
 		fmt.Println("  ⚠ --lint requested but 'helm' was not found on PATH; skipping lint (install helm to enable this check)")
 		return nil
 	}
 
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
 	fmt.Println("  running helm lint...")
-	cmd := exec.Command("helm", "lint", chartDir)
+	cmd := exec.CommandContext(ctx, "helm", "lint", cleanDir)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {

@@ -99,6 +99,8 @@ func applyDoc(doc rawDoc, proj *model.Project) {
 		proj.Ingresses = append(proj.Ingresses, ingressFromRaw(doc))
 	case "CronJob":
 		proj.CronJobs = append(proj.CronJobs, cronJobFromRaw(doc))
+	case "Secret":
+		fmt.Fprintf(os.Stderr, "warning: skipping Secret %q (manage secrets via ExternalSecrets/SealedSecrets rather than plain Helm templates)\n", doc.Metadata.Name)
 	}
 }
 
@@ -196,11 +198,13 @@ func containerFromRaw(c map[string]any) model.Container {
 				continue
 			}
 			name, _ := em["name"].(string)
-			var value string
-			if v, exists := em["value"]; exists && v != nil {
-				value = fmt.Sprintf("%v", v)
+			ev := model.EnvVar{Name: name}
+			if vf, ok := em["valueFrom"].(map[string]any); ok && len(vf) > 0 {
+				ev.ValueFrom = vf
+			} else if v, exists := em["value"]; exists && v != nil {
+				ev.Value = fmt.Sprintf("%v", v)
 			}
-			cont.Env = append(cont.Env, model.EnvVar{Name: name, Value: value})
+			cont.Env = append(cont.Env, ev)
 		}
 	}
 

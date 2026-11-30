@@ -100,8 +100,10 @@ helmify generate --input ./manifests/ --output ./chart --secure --lint
 | `--secure` | Apply CIS-aligned hardening (`securityContext`, `NetworkPolicy`, etc.) |
 | `--lint` | Run `helm lint` on the generated chart automatically (requires `helm` on PATH) |
 | `--rbac` | Generate `ServiceAccount`, `Role`, and `RoleBinding` manifests |
-| `--argocd` | Generate an ArgoCD `Application` manifest alongside the chart |
-| `--flux` | Generate a Flux `HelmRelease` manifest alongside the chart |
+| `--argocd` | Generate an ArgoCD `Application` manifest alongside the chart (requires `--repo-url`) |
+| `--flux` | Generate a Flux `HelmRelease` manifest alongside the chart (requires `--repo-url`) |
+| `--repo-url` | Git repository URL for `--argocd` / `--flux` manifests |
+| `--namespace` | Target Kubernetes namespace for `--argocd` / `--flux` manifests (default `default`) |
 
 ### Input-specific notes
 
