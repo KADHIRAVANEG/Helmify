@@ -88,6 +88,9 @@ helmify generate --input Dockerfile --name my-app --output ./chart
 
 # With security hardening and automatic helm lint
 helmify generate --input ./manifests/ --output ./chart --secure --lint
+
+# Audit manifests or a generated Helm chart for CIS security controls
+helmify audit --input ./chart --strict
 ```
 
 ### Flags
