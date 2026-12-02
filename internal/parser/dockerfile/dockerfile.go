@@ -75,12 +75,14 @@ func Parse(path string, projectName string) (*model.Project, error) {
 			for _, tok := range strings.Fields(rest) {
 				tok = strings.TrimSuffix(tok, "/tcp")
 				tok = strings.TrimSuffix(tok, "/udp")
-				if p, err := strconv.Atoi(tok); err == nil {
+				if p, err := strconv.ParseInt(tok, 10, 32); err == nil && p > 0 && p <= 65535 {
 					ports = append(ports, model.Port{
 						Name:          "http",
 						ContainerPort: int32(p),
 						Protocol:      "TCP",
 					})
+				} else {
+					return nil, fmt.Errorf("invalid EXPOSE port %q", tok)
 				}
 			}
 

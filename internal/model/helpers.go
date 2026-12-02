@@ -1,6 +1,7 @@
 package model
 
 import (
+	"math"
 	"strings"
 )
 
@@ -25,6 +26,12 @@ func SanitizeName(name string) string {
 	s := strings.ToLower(strings.TrimSpace(name))
 	s = strings.ReplaceAll(s, "_", "-")
 	s = strings.ReplaceAll(s, " ", "-")
+	s = strings.Map(func(r rune) rune {
+		if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-' {
+			return r
+		}
+		return '-'
+	}, s)
 	return strings.Trim(s, "-")
 }
 
@@ -32,10 +39,19 @@ func SanitizeName(name string) string {
 func ToInt32(v any) (int32, bool) {
 	switch n := v.(type) {
 	case int:
+		if n < math.MinInt32 || n > math.MaxInt32 {
+			return 0, false
+		}
 		return int32(n), true
 	case int64:
+		if n < math.MinInt32 || n > math.MaxInt32 {
+			return 0, false
+		}
 		return int32(n), true
 	case float64:
+		if math.IsNaN(n) || math.IsInf(n, 0) || math.Trunc(n) != n || n < math.MinInt32 || n > math.MaxInt32 {
+			return 0, false
+		}
 		return int32(n), true
 	default:
 		return 0, false
@@ -44,14 +60,6 @@ func ToInt32(v any) (int32, bool) {
 
 // ToInt converts common YAML numeric types to int.
 func ToInt(v any) (int, bool) {
-	switch n := v.(type) {
-	case int:
-		return n, true
-	case int64:
-		return int(n), true
-	case float64:
-		return int(n), true
-	default:
-		return 0, false
-	}
+	n, ok := ToInt32(v)
+	return int(n), ok
 }

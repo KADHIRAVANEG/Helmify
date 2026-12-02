@@ -67,3 +67,26 @@ func TestParse_Compose(t *testing.T) {
 		t.Errorf("unexpected command/args: cmd=%v args=%v", worker.Container.Command, worker.Container.Args)
 	}
 }
+
+func TestParsePort_RejectsInvalidNumbers(t *testing.T) {
+	for _, value := range []any{"4294967376", "-1", "0", "65536", "80:4294967376", map[string]any{"target": 4294967376}, map[string]any{"target": 80, "published": -1}, map[string]any{"target": 1.5}} {
+		if _, _, ok := parsePort(value); ok {
+			t.Errorf("invalid port accepted: %v", value)
+		}
+	}
+	for _, value := range []any{"80", "8080:80", map[string]any{"target": 80, "published": 8080}} {
+		if _, _, ok := parsePort(value); !ok {
+			t.Errorf("valid port rejected: %v", value)
+		}
+	}
+}
+
+func TestParse_RejectsReplicaOverflow(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "compose.yaml")
+	if err := os.WriteFile(path, []byte("services:\n  app:\n    image: nginx\n    deploy:\n      replicas: 4294967297\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Parse(path, "test"); err == nil {
+		t.Fatal("overflowing replica count accepted")
+	}
+}

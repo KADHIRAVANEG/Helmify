@@ -77,7 +77,11 @@ func Parse(composePath string, projectName string) (*model.Project, error) {
 			Replicas: 1,
 		}
 		if svc.Deploy.Replicas > 0 {
-			w.Replicas = int32(svc.Deploy.Replicas)
+			replicas, ok := model.ToInt32(svc.Deploy.Replicas)
+			if !ok {
+				return nil, fmt.Errorf("service %q: replica count out of range", name)
+			}
+			w.Replicas = replicas
 		}
 
 		image, tag := model.SplitImage(svc.Image)
@@ -94,7 +98,7 @@ func Parse(composePath string, projectName string) (*model.Project, error) {
 		for _, p := range svc.Ports {
 			containerPort, _, ok := parsePort(p)
 			if !ok {
-				continue
+				return nil, fmt.Errorf("service %q: invalid port %v", name, p)
 			}
 			container.Ports = append(container.Ports, model.Port{
 				Name:          "http",
@@ -132,26 +136,35 @@ func parsePort(p any) (int32, int32, bool) {
 	case string:
 		parts := strings.Split(v, ":")
 		if len(parts) == 2 {
-			host, err1 := strconv.Atoi(parts[0])
-			cont, err2 := strconv.Atoi(parts[1])
-			if err1 == nil && err2 == nil {
+			host, err1 := strconv.ParseInt(parts[0], 10, 32)
+			cont, err2 := strconv.ParseInt(parts[1], 10, 32)
+			if err1 == nil && err2 == nil && host > 0 && host <= 65535 && cont > 0 && cont <= 65535 {
 				return int32(cont), int32(host), true
 			}
 		}
 		if len(parts) == 1 {
-			cont, err := strconv.Atoi(parts[0])
-			if err == nil {
+			cont, err := strconv.ParseInt(parts[0], 10, 32)
+			if err == nil && cont > 0 && cont <= 65535 {
 				return int32(cont), int32(cont), true
 			}
 		}
 	case map[string]any:
-		target, _ := model.ToInt(v["target"])
-		published, _ := model.ToInt(v["published"])
+		target, ok := model.ToInt32(v["target"])
+		if !ok {
+			return 0, 0, false
+		}
+		published := target
+		if value, exists := v["published"]; exists {
+			published, ok = model.ToInt32(value)
+			if !ok {
+				return 0, 0, false
+			}
+		}
 		if published == 0 {
 			published = target
 		}
-		if target > 0 {
-			return int32(target), int32(published), true
+		if target > 0 && target <= 65535 && published > 0 && published <= 65535 {
+			return target, published, true
 		}
 	}
 	return 0, 0, false

@@ -83,3 +83,14 @@ func TestGenerateCmd_EndToEndDockerfile(t *testing.T) {
 		}
 	}
 }
+
+func TestRunHelmLint_RequiresHelm(t *testing.T) {
+	chart := t.TempDir()
+	if err := os.WriteFile(filepath.Join(chart, "Chart.yaml"), []byte("apiVersion: v2\nname: test\nversion: 0.1.0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", t.TempDir())
+	if err := runHelmLint(chart); err == nil {
+		t.Fatal("explicit --lint silently skipped without Helm")
+	}
+}

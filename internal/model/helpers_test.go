@@ -1,6 +1,9 @@
 package model
 
-import "testing"
+import (
+	"math"
+	"testing"
+)
 
 func TestSplitImage(t *testing.T) {
 	tests := []struct {
@@ -71,6 +74,30 @@ func TestSanitizeName(t *testing.T) {
 	for _, tt := range tests {
 		if got := SanitizeName(tt.input); got != tt.expected {
 			t.Errorf("SanitizeName(%q) = %q, want %q", tt.input, got, tt.expected)
+		}
+	}
+}
+
+func TestToInt32_RejectsOverflowAndFractions(t *testing.T) {
+	for _, value := range []any{int64(2147483648), int64(-2147483649), 1.5, math.NaN(), math.Inf(1), math.Inf(-1)} {
+		if _, ok := ToInt32(value); ok {
+			t.Errorf("accepted invalid int32: %v", value)
+		}
+	}
+	for _, value := range []any{int64(2147483647), int64(-2147483648), float64(0)} {
+		if _, ok := ToInt32(value); !ok {
+			t.Errorf("rejected valid int32: %v", value)
+		}
+	}
+}
+
+func TestSanitizeName_RemovesPathAndTemplateCharacters(t *testing.T) {
+	for _, input := range []string{"../../../../escaped", `a\b`, "{{ print 1 }}", "name\nkey: value"} {
+		name := SanitizeName(input)
+		for _, char := range name {
+			if !(char >= 'a' && char <= 'z' || char >= '0' && char <= '9' || char == '-') {
+				t.Fatalf("unsafe character in %q", name)
+			}
 		}
 	}
 }

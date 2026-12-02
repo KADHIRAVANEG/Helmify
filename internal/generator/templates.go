@@ -58,19 +58,19 @@ rbac:
 {{ $name }}:
   replicaCount: {{ .Replicas }}
   image:
-    repository: {{ .Container.Image | default "REPLACE_ME/image" }}
-    tag: "{{ .Container.Tag | default "latest" }}"
+    repository: {{ .Container.Image | default "REPLACE_ME/image" | yamlQuote }}
+    tag: {{ .Container.Tag | default "latest" | yamlQuote }}
     pullPolicy: IfNotPresent
   resources:
     requests:
-      cpu: "{{ .Container.Resources.RequestsCPU | default "100m" }}"
-      memory: "{{ .Container.Resources.RequestsMemory | default "128Mi" }}"
+      cpu: {{ .Container.Resources.RequestsCPU | default "100m" | yamlQuote }}
+      memory: {{ .Container.Resources.RequestsMemory | default "128Mi" | yamlQuote }}
     limits:
-      cpu: "{{ .Container.Resources.LimitsCPU | default "500m" }}"
-      memory: "{{ .Container.Resources.LimitsMemory | default "512Mi" }}"
+      cpu: {{ .Container.Resources.LimitsCPU | default "500m" | yamlQuote }}
+      memory: {{ .Container.Resources.LimitsMemory | default "512Mi" | yamlQuote }}
   env:
 {{- if .Container.Env }}
-{{ range .Container.Env }}    - name: {{ .Name }}
+{{ range .Container.Env }}    - name: {{ .Name | yamlQuote }}
 {{- if .ValueFrom }}
       valueFrom:
 {{ toYAMLIndent .ValueFrom 8 }}
@@ -81,29 +81,29 @@ rbac:
 {{- end }}
   ports:
 {{- if .Container.Ports }}
-{{ range .Container.Ports }}    - name: {{ .Name | default "http" }}
+{{ range .Container.Ports }}    - name: {{ .Name | default "http" | yamlQuote }}
       containerPort: {{ .ContainerPort }}
-      protocol: {{ .Protocol }}
+      protocol: {{ .Protocol | yamlQuote }}
 {{ end }}{{- else }} []
 {{- end }}{{ end }}
 
 {{ range .Project.CronJobs }}{{ $name := .Name }}
 {{ $name }}:
-  schedule: "{{ .Schedule }}"
+  schedule: {{ .Schedule | yamlQuote }}
   image:
-    repository: {{ .Container.Image | default "REPLACE_ME/image" }}
-    tag: "{{ .Container.Tag | default "latest" }}"
+    repository: {{ .Container.Image | default "REPLACE_ME/image" | yamlQuote }}
+    tag: {{ .Container.Tag | default "latest" | yamlQuote }}
     pullPolicy: IfNotPresent
   resources:
     requests:
-      cpu: "{{ .Container.Resources.RequestsCPU | default "100m" }}"
-      memory: "{{ .Container.Resources.RequestsMemory | default "128Mi" }}"
+      cpu: {{ .Container.Resources.RequestsCPU | default "100m" | yamlQuote }}
+      memory: {{ .Container.Resources.RequestsMemory | default "128Mi" | yamlQuote }}
     limits:
-      cpu: "{{ .Container.Resources.LimitsCPU | default "500m" }}"
-      memory: "{{ .Container.Resources.LimitsMemory | default "512Mi" }}"
+      cpu: {{ .Container.Resources.LimitsCPU | default "500m" | yamlQuote }}
+      memory: {{ .Container.Resources.LimitsMemory | default "512Mi" | yamlQuote }}
   env:
 {{- if .Container.Env }}
-{{ range .Container.Env }}    - name: {{ .Name }}
+{{ range .Container.Env }}    - name: {{ .Name | yamlQuote }}
 {{- if .ValueFrom }}
       valueFrom:
 {{ toYAMLIndent .ValueFrom 8 }}
@@ -181,16 +181,16 @@ spec:
           type: RuntimeDefault
 {{- end }}
       containers:
-        - name: {{ .Workload.Container.Name | default .Workload.Name }}
-          image: "{{ "{{" }} $img := index .Values "{{ .Workload.Name }}" "image" {{ "}}" }}{{ "{{" }} $img.repository {{ "}}" }}:{{ "{{" }} $img.tag {{ "}}" }}"
+        - name: {{ .Workload.Container.Name | default .Workload.Name | helmQuote }}
+          image: {{ "{{" }} $img := index .Values "{{ .Workload.Name }}" "image" {{ "}}" }}{{ "{{" }} printf "%s:%s" $img.repository $img.tag | quote {{ "}}" }}
           imagePullPolicy: {{ "{{" }} (index .Values "{{ .Workload.Name }}" "image").pullPolicy {{ "}}" }}
 {{- if .Workload.Container.Command }}
           command:
-{{ range .Workload.Container.Command }}            - {{ printf "%q" . }}
+{{ range .Workload.Container.Command }}            - {{ helmQuote . }}
 {{ end }}{{- end }}
 {{- if .Workload.Container.Args }}
           args:
-{{ range .Workload.Container.Args }}            - {{ printf "%q" . }}
+{{ range .Workload.Container.Args }}            - {{ helmQuote . }}
 {{ end }}{{- end }}
 {{- if .Secure }}
           securityContext:
@@ -224,16 +224,16 @@ spec:
 {{- end }}
 {{- $secure := .Secure }}
 {{- range .Workload.Sidecars }}
-        - name: {{ .Name }}
-          image: "{{ .Image | default "REPLACE_ME/image" }}:{{ .Tag | default "latest" }}"
+        - name: {{ .Name | helmQuote }}
+          image: {{ printf "%s:%s" (.Image | default "REPLACE_ME/image") (.Tag | default "latest") | helmQuote }}
           imagePullPolicy: IfNotPresent
 {{- if .Command }}
           command:
-{{ range .Command }}            - {{ printf "%q" . }}
+{{ range .Command }}            - {{ helmQuote . }}
 {{ end }}{{- end }}
 {{- if .Args }}
           args:
-{{ range .Args }}            - {{ printf "%q" . }}
+{{ range .Args }}            - {{ helmQuote . }}
 {{ end }}{{- end }}
 {{- if $secure }}
           securityContext:
@@ -245,27 +245,27 @@ spec:
 {{- end }}
 {{- if .Ports }}
           ports:
-{{ range .Ports }}            - name: {{ .Name | default "http" }}
+{{ range .Ports }}            - name: {{ .Name | default "http" | helmQuote }}
               containerPort: {{ .ContainerPort }}
-              protocol: {{ .Protocol }}
+              protocol: {{ .Protocol | helmQuote }}
 {{ end }}{{- end }}
 {{- if .Env }}
           env:
-{{ range .Env }}            - name: {{ .Name }}
+{{ range .Env }}            - name: {{ .Name | helmQuote }}
 {{- if .ValueFrom }}
               valueFrom:
-{{ toYAMLIndent .ValueFrom 16 }}
+{{ toHelmYAMLIndent .ValueFrom 16 }}
 {{- else }}
-              value: {{ printf "%q" .Value }}
+              value: {{ helmQuote .Value }}
 {{- end }}
 {{ end }}{{- end }}
           resources:
             requests:
-              cpu: "{{ .Resources.RequestsCPU | default "100m" }}"
-              memory: "{{ .Resources.RequestsMemory | default "128Mi" }}"
+              cpu: {{ .Resources.RequestsCPU | default "100m" | helmQuote }}
+              memory: {{ .Resources.RequestsMemory | default "128Mi" | helmQuote }}
             limits:
-              cpu: "{{ .Resources.LimitsCPU | default "500m" }}"
-              memory: "{{ .Resources.LimitsMemory | default "512Mi" }}"
+              cpu: {{ .Resources.LimitsCPU | default "500m" | helmQuote }}
+              memory: {{ .Resources.LimitsMemory | default "512Mi" | helmQuote }}
 {{- if $secure }}
           {{ "{{-" }} if and .Values.security .Values.security.tmpVolume .Values.security.tmpVolume.enabled {{ "}}" }}
           volumeMounts:
@@ -312,14 +312,14 @@ kind: Service
 metadata:
   name: {{ "{{" }} include "{{ .Project.Name }}.fullname" . {{ "}}" }}-{{ .Service.Name }}
 spec:
-  type: {{ .Service.Type }}
+  type: {{ .Service.Type | helmQuote }}
   selector:
     app.kubernetes.io/name: {{ .Service.Name }}
     app.kubernetes.io/instance: {{ "{{" }} .Release.Name {{ "}}" }}
   ports:
     - port: {{ .Service.Port }}
       targetPort: {{ .Service.TargetPort }}
-      protocol: {{ .Service.Protocol }}
+      protocol: {{ .Service.Protocol | helmQuote }}
 `
 
 const configMapTemplate = `apiVersion: v1
@@ -327,7 +327,7 @@ kind: ConfigMap
 metadata:
   name: {{ "{{" }} include "{{ .Project.Name }}.fullname" . {{ "}}" }}-{{ .ConfigMap.Name }}
 data:
-{{ range $k, $v := .ConfigMap.Data }}  {{ $k }}: {{ printf "%q" $v }}
+{{ range $k, $v := .ConfigMap.Data }}  {{ helmQuote $k }}: {{ helmQuote $v }}
 {{ end }}
 `
 
@@ -337,13 +337,13 @@ metadata:
   name: {{ "{{" }} include "{{ .Project.Name }}.fullname" . {{ "}}" }}-{{ .Ingress.Name }}
 spec:
 {{- if .Ingress.Class }}
-  ingressClassName: {{ .Ingress.Class }}
+  ingressClassName: {{ .Ingress.Class | helmQuote }}
 {{- end }}
   rules:
-    - host: {{ .Ingress.Host }}
+    - host: {{ .Ingress.Host | helmQuote }}
       http:
         paths:
-          - path: {{ .Ingress.Path }}
+          - path: {{ .Ingress.Path | helmQuote }}
             pathType: Prefix
             backend:
               service:
@@ -365,7 +365,7 @@ spec:
     targetRevision: HEAD
   destination:
     server: 'https://kubernetes.default.svc'
-    namespace: {{ .Namespace }}
+    namespace: {{ .Namespace | yamlQuote }}
   syncPolicy:
     automated:
       prune: true
@@ -379,7 +379,7 @@ metadata:
   namespace: flux-system
 spec:
   interval: 1m
-  url: {{ .RepoURL }}
+  url: {{ .RepoURL | yamlQuote }}
   ref:
     branch: main
 ---
@@ -387,7 +387,7 @@ apiVersion: helm.toolkit.fluxcd.io/v2beta1
 kind: HelmRelease
 metadata:
   name: {{ .Project.Name }}
-  namespace: {{ .Namespace }}
+  namespace: {{ .Namespace | yamlQuote }}
 spec:
   interval: 5m
   chart:
@@ -429,16 +429,16 @@ spec:
               type: RuntimeDefault
 {{- end }}
           containers:
-            - name: {{ .CronJob.Container.Name | default .CronJob.Name }}
-              image: "{{ "{{" }} $img := index .Values "{{ .CronJob.Name }}" "image" {{ "}}" }}{{ "{{" }} $img.repository {{ "}}" }}:{{ "{{" }} $img.tag {{ "}}" }}"
+            - name: {{ .CronJob.Container.Name | default .CronJob.Name | helmQuote }}
+              image: {{ "{{" }} $img := index .Values "{{ .CronJob.Name }}" "image" {{ "}}" }}{{ "{{" }} printf "%s:%s" $img.repository $img.tag | quote {{ "}}" }}
               imagePullPolicy: {{ "{{" }} (index .Values "{{ .CronJob.Name }}" "image").pullPolicy {{ "}}" }}
 {{- if .CronJob.Container.Command }}
               command:
-{{ range .CronJob.Container.Command }}                - {{ printf "%q" . }}
+{{ range .CronJob.Container.Command }}                - {{ helmQuote . }}
 {{ end }}{{- end }}
 {{- if .CronJob.Container.Args }}
               args:
-{{ range .CronJob.Container.Args }}                - {{ printf "%q" . }}
+{{ range .CronJob.Container.Args }}                - {{ helmQuote . }}
 {{ end }}{{- end }}
 {{- if .Secure }}
               securityContext:
@@ -468,16 +468,16 @@ spec:
 {{- end }}
 {{- $secure := .Secure }}
 {{- range .CronJob.Sidecars }}
-            - name: {{ .Name }}
-              image: "{{ .Image | default "REPLACE_ME/image" }}:{{ .Tag | default "latest" }}"
+            - name: {{ .Name | helmQuote }}
+              image: {{ printf "%s:%s" (.Image | default "REPLACE_ME/image") (.Tag | default "latest") | helmQuote }}
               imagePullPolicy: IfNotPresent
 {{- if .Command }}
               command:
-{{ range .Command }}                - {{ printf "%q" . }}
+{{ range .Command }}                - {{ helmQuote . }}
 {{ end }}{{- end }}
 {{- if .Args }}
               args:
-{{ range .Args }}                - {{ printf "%q" . }}
+{{ range .Args }}                - {{ helmQuote . }}
 {{ end }}{{- end }}
 {{- if $secure }}
               securityContext:
@@ -487,13 +487,29 @@ spec:
                   drop:
                     - ALL
 {{- end }}
+{{- if .Ports }}
+              ports:
+{{ range .Ports }}                - name: {{ .Name | default "http" | helmQuote }}
+                  containerPort: {{ .ContainerPort }}
+                  protocol: {{ .Protocol | helmQuote }}
+{{ end }}{{- end }}
+{{- if .Env }}
+              env:
+{{ range .Env }}                - name: {{ .Name | helmQuote }}
+{{- if .ValueFrom }}
+                  valueFrom:
+{{ toHelmYAMLIndent .ValueFrom 20 }}
+{{- else }}
+                  value: {{ helmQuote .Value }}
+{{- end }}
+{{ end }}{{- end }}
               resources:
                 requests:
-                  cpu: "{{ .Resources.RequestsCPU | default "100m" }}"
-                  memory: "{{ .Resources.RequestsMemory | default "128Mi" }}"
+                  cpu: {{ .Resources.RequestsCPU | default "100m" | helmQuote }}
+                  memory: {{ .Resources.RequestsMemory | default "128Mi" | helmQuote }}
                 limits:
-                  cpu: "{{ .Resources.LimitsCPU | default "500m" }}"
-                  memory: "{{ .Resources.LimitsMemory | default "512Mi" }}"
+                  cpu: {{ .Resources.LimitsCPU | default "500m" | helmQuote }}
+                  memory: {{ .Resources.LimitsMemory | default "512Mi" | helmQuote }}
 {{- if $secure }}
               {{ "{{-" }} if and .Values.security .Values.security.tmpVolume .Values.security.tmpVolume.enabled {{ "}}" }}
               volumeMounts:

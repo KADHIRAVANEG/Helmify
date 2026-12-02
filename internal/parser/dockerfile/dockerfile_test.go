@@ -42,3 +42,15 @@ CMD ["--port", "8080"]
 		t.Errorf("unexpected services: %+v", proj.Services)
 	}
 }
+
+func TestParse_RejectsInvalidExposePorts(t *testing.T) {
+	for _, port := range []string{"4294967376", "-1", "0", "65536", "not-a-port"} {
+		path := filepath.Join(t.TempDir(), "Dockerfile")
+		if err := os.WriteFile(path, []byte("FROM nginx\nEXPOSE "+port+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Parse(path, "test"); err == nil {
+			t.Errorf("invalid port accepted: %s", port)
+		}
+	}
+}

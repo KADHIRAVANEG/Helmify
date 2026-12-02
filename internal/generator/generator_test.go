@@ -100,7 +100,7 @@ func TestGenerate_ServiceSelectorAndNetworkPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(argoBytes), "https://github.com/example/my-app.git") || !strings.Contains(string(argoBytes), "namespace: prod") {
+	if !strings.Contains(string(argoBytes), "https://github.com/example/my-app.git") || !strings.Contains(string(argoBytes), `namespace: "prod"`) {
 		t.Errorf("unexpected argocd manifest:\n%s", string(argoBytes))
 	}
 
@@ -126,7 +126,7 @@ func TestGenerate_ServiceSelectorAndNetworkPolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	ing := string(ingBytes)
-	if !strings.Contains(ing, "ingressClassName: nginx") || !strings.Contains(ing, "-api-server") {
+	if !strings.Contains(ing, `ingressClassName: "nginx"`) || !strings.Contains(ing, "-api-server") {
 		t.Errorf("unexpected ingress template:\n%s", ing)
 	}
 
@@ -237,7 +237,7 @@ func TestGenerate_MultiContainerSidecar(t *testing.T) {
 		t.Fatal(err)
 	}
 	dep := string(depBytes)
-	if !strings.Contains(dep, "- name: metrics-exporter") || !strings.Contains(dep, "prom/nginx-exporter:latest") {
+	if !strings.Contains(dep, `- name: "metrics-exporter"`) || !strings.Contains(dep, "prom/nginx-exporter:latest") {
 		t.Errorf("expected sidecar container in deployment template, got:\n%s", dep)
 	}
 }

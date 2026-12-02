@@ -90,6 +90,7 @@ helmify generate --input Dockerfile --name my-app --output ./chart
 helmify generate --input ./manifests/ --output ./chart --secure --lint
 
 # Audit manifests or a generated Helm chart for CIS security controls
+# Chart auditing requires helm on PATH and checks rendered default values.
 helmify audit --input ./chart --strict
 ```
 

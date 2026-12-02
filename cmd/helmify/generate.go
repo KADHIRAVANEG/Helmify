@@ -153,7 +153,10 @@ func validateRepoURL(raw string) error {
 }
 
 func runHelmLint(chartDir string) error {
-	cleanDir := filepath.Clean(chartDir)
+	cleanDir, err := filepath.Abs(chartDir)
+	if err != nil {
+		return err
+	}
 	if cleanDir == "" || cleanDir == "/" || cleanDir == "." {
 		return fmt.Errorf("refusing to run helm lint on unsafe path %q", chartDir)
 	}
@@ -162,8 +165,7 @@ func runHelmLint(chartDir string) error {
 	}
 
 	if _, err := exec.LookPath("helm"); err != nil {
-		fmt.Println("  ⚠ --lint requested but 'helm' was not found on PATH; skipping lint (install helm to enable this check)")
-		return nil
+		return fmt.Errorf("--lint requires helm on PATH: %w", err)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

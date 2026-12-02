@@ -3,14 +3,16 @@
 package audit
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
+	"time"
 
 	goyaml "gopkg.in/yaml.v3"
 )
@@ -42,71 +44,95 @@ func Run(targetDir string) (*Report, error) {
 		return nil, fmt.Errorf("audit target %q must be a directory", targetDir)
 	}
 
-	// If auditing a Helm chart root, inspect its templates/ directory.
-	scanDir := targetDir
-	tmplDir := filepath.Join(targetDir, "templates")
-	if st, err := os.Stat(tmplDir); err == nil && st.IsDir() {
-		scanDir = tmplDir
-	}
-
-	var files []string
-	if err := filepath.WalkDir(scanDir, func(path string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if d.IsDir() {
-			return nil
-		}
-		ext := strings.ToLower(filepath.Ext(d.Name()))
-		if ext == ".yaml" || ext == ".yml" {
-			files = append(files, path)
-		}
-		return nil
-	}); err != nil {
-		return nil, fmt.Errorf("walking %q: %w", scanDir, err)
-	}
-
-	if len(files) == 0 {
-		return nil, fmt.Errorf("no YAML files found in %s", scanDir)
-	}
-
-	report := &Report{Target: targetDir}
-	hasNetworkPolicy := false
-	workloadCount := 0
-
-	for _, f := range files {
-		docs, err := decodeYAMLDocs(f)
+	var docs []rawDoc
+	if _, err := os.Stat(filepath.Join(targetDir, "Chart.yaml")); err == nil {
+		// Evaluate the manifests Helm actually produces, including values,
+		// conditionals and helpers, rather than guessing at template syntax.
+		abs, err := filepath.Abs(targetDir)
 		if err != nil {
-			return nil, fmt.Errorf("parsing %s: %w", f, err)
+			return nil, err
 		}
-		for _, doc := range docs {
-			switch doc.Kind {
-			case "NetworkPolicy":
-				hasNetworkPolicy = true
-			case "Deployment", "StatefulSet", "DaemonSet", "CronJob":
-				workloadCount++
-				report.Findings = append(report.Findings, auditWorkload(doc)...)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "helm", "template", "helmify-audit", abs)
+		var stderr strings.Builder
+		cmd.Stderr = &stderr
+		raw, err := cmd.Output()
+		if err != nil {
+			return nil, fmt.Errorf("rendering Helm chart (helm is required): %w: %s", err, stderr.String())
+		}
+		docs, err = decodeYAML(raw)
+		if err != nil {
+			return nil, fmt.Errorf("parsing rendered Helm chart: %w", err)
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	} else {
+		err := filepath.WalkDir(targetDir, func(path string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if d.IsDir() {
+				return nil
+			}
+			ext := strings.ToLower(filepath.Ext(d.Name()))
+			if ext != ".yaml" && ext != ".yml" {
+				return nil
+			}
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			parsed, err := decodeYAML(raw)
+			if err != nil {
+				return fmt.Errorf("parsing %s: %w", path, err)
+			}
+			docs = append(docs, parsed...)
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	report := &Report{Target: targetDir}
+	var workloads, policies []rawDoc
+	var collect func(rawDoc)
+	collect = func(doc rawDoc) {
+		switch doc.Kind {
+		case "List":
+			for _, item := range doc.Items {
+				collect(item)
+			}
+		case "NetworkPolicy":
+			policies = append(policies, doc)
+		case "Deployment", "StatefulSet", "DaemonSet", "CronJob", "Pod", "Job", "ReplicaSet", "ReplicationController":
+			workloads = append(workloads, doc)
+			report.Findings = append(report.Findings, auditWorkload(doc)...)
+		}
+	}
+	for _, doc := range docs {
+		collect(doc)
+	}
+	if len(workloads) == 0 {
+		return nil, fmt.Errorf("no supported workloads found in %s; no security checks performed", targetDir)
+	}
+	protected := true
+	for _, workload := range workloads {
+		covered := false
+		for _, policy := range policies {
+			if policyCovers(policy, workload) {
+				covered = true
+				break
 			}
 		}
-	}
-
-	if workloadCount > 0 {
-		if hasNetworkPolicy {
-			report.Findings = append(report.Findings, Finding{
-				Resource: "chart/manifests",
-				Check:    "NetworkPolicy",
-				Passed:   true,
-				Message:  "NetworkPolicy resource present",
-			})
-		} else {
-			report.Findings = append(report.Findings, Finding{
-				Resource: "chart/manifests",
-				Check:    "NetworkPolicy",
-				Passed:   false,
-				Message:  "no NetworkPolicy found (consider running helmify generate --secure)",
-			})
+		if !covered {
+			protected = false
 		}
 	}
+	report.Findings = append(report.Findings, Finding{
+		Resource: "chart/manifests", Check: "NetworkPolicy", Passed: protected,
+		Message: boolMsg(protected, "every workload has a matching ingress/egress isolation policy", "missing matching ingress/egress isolation policy for one or more workloads"),
+	})
 
 	for _, f := range report.Findings {
 		if f.Passed {
@@ -122,29 +148,21 @@ func Run(targetDir string) (*Report, error) {
 type rawDoc struct {
 	Kind     string `yaml:"kind"`
 	Metadata struct {
-		Name string `yaml:"name"`
+		Name      string            `yaml:"name"`
+		Namespace string            `yaml:"namespace"`
+		Labels    map[string]string `yaml:"labels"`
 	} `yaml:"metadata"`
-	Spec map[string]any `yaml:"spec"`
+	Spec  map[string]any `yaml:"spec"`
+	Items []rawDoc       `yaml:"items"`
 }
 
-func decodeYAMLDocs(path string) ([]rawDoc, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	// Strip Helm template directives before YAML decoding so generated charts
-	// can be audited without requiring a live Helm render pass.
-	sanitized := stripHelmTemplates(string(raw))
-	dec := goyaml.NewDecoder(strings.NewReader(sanitized))
+func decodeYAML(raw []byte) ([]rawDoc, error) {
+	dec := goyaml.NewDecoder(strings.NewReader(string(raw)))
 	var docs []rawDoc
 	for {
 		var doc rawDoc
 		if err := dec.Decode(&doc); err != nil {
 			if errors.Is(err, io.EOF) {
-				break
-			}
-			// If a Helm template file still has non-YAML control lines, skip it gracefully.
-			if strings.Contains(string(raw), "{{") {
 				break
 			}
 			return nil, err
@@ -156,29 +174,94 @@ func decodeYAMLDocs(path string) ([]rawDoc, error) {
 	return docs, nil
 }
 
-var helmExprRe = regexp.MustCompile(`\{\{-?.*?-?\}\}`)
-
-func stripHelmTemplates(src string) string {
-	lines := strings.Split(src, "\n")
-	out := make([]string, 0, len(lines))
-	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "{{") && strings.HasSuffix(trimmed, "}}") {
-			continue
-		}
-		if strings.Contains(line, "{{") {
-			line = helmExprRe.ReplaceAllString(line, "templated")
-		}
-		out = append(out, line)
+// A policy must select the workload in the same namespace and isolate both
+// directions. An allow-all rule must never count as isolation.
+func policyCovers(policy, workload rawDoc) bool {
+	if policy.Metadata.Namespace != workload.Metadata.Namespace {
+		return false
 	}
-	return strings.Join(out, "\n")
+	selector, ok := policy.Spec["podSelector"].(map[string]any)
+	if !ok {
+		return false
+	}
+	labels := workload.Metadata.Labels
+	if workload.Kind != "Pod" {
+		spec := workload.Spec
+		if workload.Kind == "CronJob" {
+			jt, _ := spec["jobTemplate"].(map[string]any)
+			spec, _ = jt["spec"].(map[string]any)
+		}
+		tmpl, _ := spec["template"].(map[string]any)
+		meta, _ := tmpl["metadata"].(map[string]any)
+		raw, _ := meta["labels"].(map[string]any)
+		labels = make(map[string]string)
+		for key, val := range raw {
+			labels[key], _ = val.(string)
+		}
+	}
+	if len(selector) > 0 {
+		matches, ok := selector["matchLabels"].(map[string]any)
+		if !ok || len(selector) != 1 {
+			return false
+		}
+		for key, val := range matches {
+			if actual, exists := labels[key]; !exists || actual != val {
+				return false
+			}
+		}
+	}
+	types, _ := policy.Spec["policyTypes"].([]any)
+	ingress, egress := false, false
+	for _, kind := range types {
+		ingress = ingress || kind == "Ingress"
+		egress = egress || kind == "Egress"
+	}
+	if !ingress || !egress {
+		return false
+	}
+	for direction, peerKey := range map[string]string{"ingress": "from", "egress": "to"} {
+		if raw, exists := policy.Spec[direction]; exists && raw != nil {
+			rules, ok := raw.([]any)
+			if !ok {
+				return false
+			}
+			for _, item := range rules {
+				rule, ok := item.(map[string]any)
+				if !ok {
+					return false
+				}
+				peers, _ := rule[peerKey].([]any)
+				ports, _ := rule["ports"].([]any)
+				if len(peers) == 0 && len(ports) == 0 {
+					return false
+				}
+				// An empty peer selector matches every pod. Require a port
+				// restriction in that case (as in the generated DNS rule).
+				for _, peer := range peers {
+					pm, _ := peer.(map[string]any)
+					if len(pm) == 0 && len(ports) == 0 {
+						return false
+					}
+					for _, field := range []string{"namespaceSelector", "podSelector"} {
+						if value, exists := pm[field]; exists {
+							m, _ := value.(map[string]any)
+							if len(m) == 0 && len(pm) == 1 && len(ports) == 0 {
+								return false
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return true
 }
 
 func auditWorkload(doc rawDoc) []Finding {
 	resName := fmt.Sprintf("%s/%s", doc.Kind, doc.Metadata.Name)
 	podSpec := extractPodSpec(doc)
 	if podSpec == nil {
-		return nil
+		return []Finding{{Resource: resName, Check: "podSpec", Message: "missing pod spec"}}
 	}
 
 	var findings []Finding
@@ -206,16 +289,41 @@ func auditWorkload(doc rawDoc) []Finding {
 		Message:  boolMsg(seccompOK, "seccompProfile is RuntimeDefault/Localhost", "seccompProfile is not configured"),
 	})
 
-	// Container-level checks
+	// Inspect every container, including init and ephemeral containers.
 	containers, _ := podSpec["containers"].([]any)
+	if len(containers) == 0 {
+		findings = append(findings, Finding{Resource: resName, Check: "containers", Message: "no containers found"})
+	}
+	for _, key := range []string{"initContainers", "ephemeralContainers"} {
+		extra, _ := podSpec[key].([]any)
+		containers = append(containers, extra...)
+	}
+	for _, field := range []string{"hostNetwork", "hostPID", "hostIPC"} {
+		if enabled, _ := podSpec[field].(bool); enabled {
+			findings = append(findings, Finding{Resource: resName, Check: field, Message: field + " must not be true"})
+		}
+	}
 	for _, item := range containers {
 		c, ok := item.(map[string]any)
 		if !ok {
+			findings = append(findings, Finding{Resource: resName, Check: "containers", Message: "invalid container entry"})
 			continue
 		}
 		cname, _ := c["name"].(string)
 		target := fmt.Sprintf("%s[%s]", resName, cname)
 		sc, _ := c["securityContext"].(map[string]any)
+		if privileged, _ := sc["privileged"].(bool); privileged {
+			findings = append(findings, Finding{Resource: target, Check: "privileged", Message: "privileged container"})
+		}
+		if nonRoot, exists := sc["runAsNonRoot"].(bool); exists && !nonRoot {
+			findings = append(findings, Finding{Resource: target, Check: "runAsNonRoot", Message: "container overrides non-root policy"})
+		}
+		if uid, exists := sc["runAsUser"]; exists && fmt.Sprint(uid) == "0" {
+			findings = append(findings, Finding{Resource: target, Check: "runAsUser", Message: "container explicitly runs as UID 0"})
+		}
+		if profile, ok := sc["seccompProfile"].(map[string]any); ok && profile["type"] == "Unconfined" {
+			findings = append(findings, Finding{Resource: target, Check: "seccompProfile", Message: "container overrides seccomp with Unconfined"})
+		}
 
 		ape, hasAPE := sc["allowPrivilegeEscalation"].(bool)
 		apeOK := hasAPE && !ape
@@ -245,6 +353,11 @@ func auditWorkload(doc rawDoc) []Finding {
 				}
 			}
 		}
+		if caps, ok := sc["capabilities"].(map[string]any); ok {
+			if add, ok := caps["add"].([]any); ok && len(add) > 0 {
+				dropAll = false
+			}
+		}
 		findings = append(findings, Finding{
 			Resource: target,
 			Check:    "capabilities.drop",
@@ -254,9 +367,9 @@ func auditWorkload(doc rawDoc) []Finding {
 
 		resOK := false
 		if res, ok := c["resources"].(map[string]any); ok {
-			_, hasReq := res["requests"].(map[string]any)
-			_, hasLim := res["limits"].(map[string]any)
-			resOK = hasReq && hasLim
+			req, hasReq := res["requests"].(map[string]any)
+			lim, hasLim := res["limits"].(map[string]any)
+			resOK = hasReq && hasLim && hasCPUAndMemory(req) && hasCPUAndMemory(lim)
 		}
 		findings = append(findings, Finding{
 			Resource: target,
@@ -270,6 +383,9 @@ func auditWorkload(doc rawDoc) []Finding {
 }
 
 func extractPodSpec(doc rawDoc) map[string]any {
+	if doc.Kind == "Pod" {
+		return doc.Spec
+	}
 	if doc.Kind == "CronJob" {
 		jt, _ := doc.Spec["jobTemplate"].(map[string]any)
 		js, _ := jt["spec"].(map[string]any)
@@ -287,4 +403,14 @@ func boolMsg(ok bool, passMsg, failMsg string) string {
 		return passMsg
 	}
 	return failMsg
+}
+
+func hasCPUAndMemory(resources map[string]any) bool {
+	for _, key := range []string{"cpu", "memory"} {
+		val, ok := resources[key]
+		if !ok || val == nil || strings.TrimSpace(fmt.Sprint(val)) == "" {
+			return false
+		}
+	}
+	return true
 }
