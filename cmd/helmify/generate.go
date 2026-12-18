@@ -35,7 +35,7 @@ var generateCmd = &cobra.Command{
 	Use:   "generate",
 	Short: "Generate a Helm chart",
 	Long:  `Generate a Helm chart from a directory of Kubernetes YAML manifests, a docker-compose.yml file, or a Dockerfile.`,
-	RunE: func(cmd *cobra.Command, args []string) error {
+	RunE: func(_ *cobra.Command, _ []string) error {
 		if input == "" {
 			return fmt.Errorf("--input is required")
 		}
@@ -172,7 +172,7 @@ func runHelmLint(chartDir string) error {
 	defer cancel()
 
 	fmt.Println("  running helm lint...")
-	cmd := exec.CommandContext(ctx, "helm", "lint", cleanDir)
+	cmd := exec.CommandContext(ctx, "helm", "lint", cleanDir) // #nosec G204 -- fixed executable and subcommand, absolute path passed as one argument, no shell.
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {

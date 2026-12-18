@@ -1,11 +1,14 @@
 package compose
 
 import (
+	"strings"
+
 	"os"
 	"path/filepath"
 	"testing"
 )
 
+//nolint:gocyclo // Regression scenario checks related output invariants together.
 func TestParse_Compose(t *testing.T) {
 	dir := t.TempDir()
 	composeFile := filepath.Join(dir, "docker-compose.yml")
@@ -88,5 +91,48 @@ func TestParse_RejectsReplicaOverflow(t *testing.T) {
 	}
 	if _, err := Parse(path, "test"); err == nil {
 		t.Fatal("overflowing replica count accepted")
+	}
+}
+
+func TestParsePortBindingsAndProtocols(t *testing.T) {
+	for _, input := range []any{"127.0.0.1:8080:53/udp", "[::1]:8080:53/udp", "8080:53/udp", map[string]any{"target": 53, "published": "8080", "protocol": "udp"}, 53} {
+		target, _, proto, ok := parsePortDetails(input)
+		if !ok || target != 53 {
+			t.Fatalf("valid port rejected: %v", input)
+		}
+		if _, numeric := input.(int); !numeric && proto != "UDP" {
+			t.Fatal("UDP lost")
+		}
+	}
+	for _, input := range []any{"8000-8010:80", "80/bogus", "bad-host:8080:80", map[string]any{"target": 80, "published": "70000"}} {
+		if _, _, _, ok := parsePortDetails(input); ok {
+			t.Fatalf("invalid port accepted: %v", input)
+		}
+	}
+}
+
+func TestParseReplicaZeroAndNegative(t *testing.T) {
+	for _, replicas := range []string{"", "    deploy:\n      replicas: 0\n", "    deploy:\n      replicas: -1\n"} {
+		path := filepath.Join(t.TempDir(), "compose.yaml")
+		if err := os.WriteFile(path, []byte("services:\n  app:\n    image: nginx\n"+replicas), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		proj, err := Parse(path, "app")
+		if strings.Contains(replicas, "-1") {
+			if err == nil {
+				t.Fatal("negative replicas accepted")
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		expected := int32(1)
+		if replicas != "" {
+			expected = 0
+		}
+		if proj.Workloads[0].Replicas != expected {
+			t.Fatal("replica count changed")
+		}
 	}
 }

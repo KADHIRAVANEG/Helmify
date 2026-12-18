@@ -13,16 +13,37 @@ const helmignoreTemplate = `.git/
 *.swp
 *.bak
 .DS_Store
+.helmify-files.json
+.helmify-*
 `
 
-const helpersTemplate = `{{ "{{-" }} define "{{ .Name }}.fullname" -{{ "}}" }}
-{{ "{{-" }} .Release.Name -{{ "}}" }}-{{ "{{" }} .Chart.Name {{ "}}" }}
+const helpersTemplate = `{{ "{{-" }} define "{{ .Name }}.resourceName" -{{ "}}" }}
+{{ "{{-" }} $name := printf "%s-%s" (include "{{ .Name }}.fullname" (index . 0)) (index . 1) {{ "}}" }}
+{{ "{{-" }} if gt (len $name) 63 {{ "}}" }}{{ "{{" }} fail "generated resource name exceeds 63 characters; use shorter release/chart/resource names" {{ "}}" }}{{ "{{" }} end {{ "}}" }}
+{{ "{{-" }} $name {{ "}}" }}
+{{ "{{-" }} end {{ "}}" }}
+
+{{ "{{-" }} define "{{ .Name }}.fullname" -{{ "}}" }}
+{{ "{{-" }} $name := printf "%s-%s" .Release.Name .Chart.Name {{ "}}" }}
+{{ "{{-" }} if gt (len $name) 63 {{ "}}" }}{{ "{{" }} fail "release/chart resource name exceeds 63 characters" {{ "}}" }}{{ "{{" }} end {{ "}}" }}
+{{ "{{-" }} $name {{ "}}" }}
 {{ "{{-" }} end {{ "}}" }}
 
 {{ "{{-" }} define "{{ .Name }}.labels" -{{ "}}" }}
 app.kubernetes.io/name: {{ "{{" }} .Chart.Name {{ "}}" }}
 app.kubernetes.io/instance: {{ "{{" }} .Release.Name {{ "}}" }}
 app.kubernetes.io/managed-by: {{ "{{" }} .Release.Service {{ "}}" }}
+{{ "{{-" }} end {{ "}}" }}
+{{ "{{-" }} define "{{ .Name }}.serviceAccountName" -{{ "}}" }}
+{{ "{{-" }} if .Values.serviceAccount {{ "}}" }}
+{{ "{{-" }} if .Values.serviceAccount.name {{ "}}" }}{{ "{{" }} .Values.serviceAccount.name {{ "}}" }}
+{{ "{{-" }} else if .Values.serviceAccount.create {{ "}}" }}{{ "{{" }} include "{{ .Name }}.fullname" . {{ "}}" }}
+{{ "{{-" }} else {{ "}}" }}default{{ "{{" }} end {{ "}}" }}
+{{ "{{-" }} else {{ "}}" }}default{{ "{{" }} end {{ "}}" }}
+{{ "{{-" }} end {{ "}}" }}
+{{ "{{-" }} define "{{ .Name }}.image" -{{ "}}" }}
+{{ "{{-" }} if contains "@" .repository {{ "}}" }}{{ "{{" }} .repository {{ "}}" }}
+{{ "{{-" }} else {{ "}}" }}{{ "{{" }} printf "%s:%s" .repository (.tag | default "latest") {{ "}}" }}{{ "{{" }} end {{ "}}" }}
 {{ "{{-" }} end {{ "}}" }}
 `
 
@@ -41,7 +62,7 @@ security:
   runAsUser: 1000
   fsGroup: 2000
   tmpVolume:
-    enabled: true
+    enabled: {{ not .DisableTmp }}
     sizeLimit: 64Mi
 {{- end }}
 {{- if .Options.RBAC }}
@@ -59,7 +80,7 @@ rbac:
   replicaCount: {{ .Replicas }}
   image:
     repository: {{ .Container.Image | default "REPLACE_ME/image" | yamlQuote }}
-    tag: {{ .Container.Tag | default "latest" | yamlQuote }}
+    tag: {{ .Container | imageTag | yamlQuote }}
     pullPolicy: IfNotPresent
   resources:
     requests:
@@ -92,7 +113,7 @@ rbac:
   schedule: {{ .Schedule | yamlQuote }}
   image:
     repository: {{ .Container.Image | default "REPLACE_ME/image" | yamlQuote }}
-    tag: {{ .Container.Tag | default "latest" | yamlQuote }}
+    tag: {{ .Container | imageTag | yamlQuote }}
     pullPolicy: IfNotPresent
   resources:
     requests:
@@ -126,8 +147,8 @@ helm install {{ .Name }} ./{{ .Name }}
 
 ## Workloads
 
-{{ range .Workloads }}- **{{ .Kind }}/{{ .Name }}** — image ` + "`{{ .Container.Image }}:{{ .Container.Tag }}`" + `, {{ .Replicas }} replica(s)
-{{ end }}{{ range .CronJobs }}- **CronJob/{{ .Name }}** — image ` + "`{{ .Container.Image }}:{{ .Container.Tag }}`" + `, schedule: ` + "`{{ .Schedule }}`" + `
+{{ range .Workloads }}- **{{ .Kind }}/{{ .Name }}** — image ` + "`{{ imageRef .Container }}`" + `, {{ .Replicas }} replica(s)
+{{ end }}{{ range .CronJobs }}- **CronJob/{{ .Name }}** — image ` + "`{{ imageRef .Container }}`" + `, schedule: ` + "`{{ .Schedule }}`" + `
 {{ end }}
 ## Values
 
@@ -152,12 +173,19 @@ helm template {{ .Name }} ./{{ .Name }}
 const workloadTemplate = `apiVersion: apps/v1
 kind: {{ .Workload.Kind }}
 metadata:
-  name: {{ "{{" }} include "{{ .Project.Name }}.fullname" . {{ "}}" }}-{{ .Workload.Name }}
+  name: {{ "{{" }} include "{{ .Project.Name }}.resourceName" (list . "{{ .Workload.Name }}") {{ "}}" }}
   labels:
     {{ "{{-" }} include "{{ .Project.Name }}.labels" . | nindent 4 {{ "}}" }}
 spec:
 {{- if ne .Workload.Kind "DaemonSet" }}
   replicas: {{ "{{" }} index .Values "{{ .Workload.Name }}" "replicaCount" {{ "}}" }}
+{{- end }}
+{{- if eq .Workload.Kind "StatefulSet" }}
+  serviceName: {{ "{{" }} include "{{ .Project.Name }}.resourceName" (list . "{{ .Workload.ServiceName }}") {{ "}}" }}
+{{- if .Workload.VolumeClaimTemplates }}
+  volumeClaimTemplates:
+{{ toHelmYAMLIndent .Workload.VolumeClaimTemplates 4 }}
+{{- end }}
 {{- end }}
   selector:
     matchLabels:
@@ -166,12 +194,19 @@ spec:
   template:
     metadata:
       labels:
+{{- range $key, $value := .Workload.PodLabels }}
+        {{ helmQuote $key }}: {{ helmQuote $value }}
+{{- end }}
         app.kubernetes.io/name: {{ .Workload.Name }}
         app.kubernetes.io/instance: {{ "{{" }} .Release.Name {{ "}}" }}
     spec:
-      {{ "{{-" }} if and .Values.serviceAccount .Values.serviceAccount.create {{ "}}" }}
-      serviceAccountName: {{ "{{" }} include "{{ .Project.Name }}.fullname" . {{ "}}" }}
-      {{ "{{-" }} end {{ "}}" }}
+      automountServiceAccountToken: false
+{{- with (podExtras .Workload.PodExtras .Secure) }}
+{{ toHelmYAMLIndent . 6 }}
+{{- end }}
+{{- if not .Workload.PodExtras.serviceAccountName }}
+      serviceAccountName: {{ "{{" }} include "{{ .Project.Name }}.serviceAccountName" . | quote {{ "}}" }}
+{{- end }}
 {{- if .Secure }}
       securityContext:
         runAsNonRoot: true
@@ -182,7 +217,10 @@ spec:
 {{- end }}
       containers:
         - name: {{ .Workload.Container.Name | default .Workload.Name | helmQuote }}
-          image: {{ "{{" }} $img := index .Values "{{ .Workload.Name }}" "image" {{ "}}" }}{{ "{{" }} printf "%s:%s" $img.repository $img.tag | quote {{ "}}" }}
+          image: {{ "{{" }} $img := index .Values "{{ .Workload.Name }}" "image" {{ "}}" }}{{ "{{" }} include "{{ .Project.Name }}.image" $img | quote {{ "}}" }}
+{{- if .Workload.Container.Extras }}
+{{ toHelmYAMLIndent .Workload.Container.Extras 10 }}
+{{- end }}
           imagePullPolicy: {{ "{{" }} (index .Values "{{ .Workload.Name }}" "image").pullPolicy {{ "}}" }}
 {{- if .Workload.Container.Command }}
           command:
@@ -215,7 +253,7 @@ spec:
             limits:
               cpu: {{ "{{" }} (index .Values "{{ .Workload.Name }}" "resources" "limits" "cpu") {{ "}}" }}
               memory: {{ "{{" }} (index .Values "{{ .Workload.Name }}" "resources" "limits" "memory") {{ "}}" }}
-{{- if .Secure }}
+{{- if and .Secure (not .Workload.Container.Extras.volumeMounts) }}
           {{ "{{-" }} if and .Values.security .Values.security.tmpVolume .Values.security.tmpVolume.enabled {{ "}}" }}
           volumeMounts:
             - name: tmp
@@ -225,7 +263,10 @@ spec:
 {{- $secure := .Secure }}
 {{- range .Workload.Sidecars }}
         - name: {{ .Name | helmQuote }}
-          image: {{ printf "%s:%s" (.Image | default "REPLACE_ME/image") (.Tag | default "latest") | helmQuote }}
+          image: {{ imageRef . | helmQuote }}
+{{- if .Extras }}
+{{ toHelmYAMLIndent .Extras 10 }}
+{{- end }}
           imagePullPolicy: IfNotPresent
 {{- if .Command }}
           command:
@@ -266,7 +307,7 @@ spec:
             limits:
               cpu: {{ .Resources.LimitsCPU | default "500m" | helmQuote }}
               memory: {{ .Resources.LimitsMemory | default "512Mi" | helmQuote }}
-{{- if $secure }}
+{{- if and $secure (not .Extras.volumeMounts) }}
           {{ "{{-" }} if and .Values.security .Values.security.tmpVolume .Values.security.tmpVolume.enabled {{ "}}" }}
           volumeMounts:
             - name: tmp
@@ -274,7 +315,7 @@ spec:
           {{ "{{-" }} end {{ "}}" }}
 {{- end }}
 {{- end }}
-{{- if .Secure }}
+{{- if and .Secure (not .Workload.PodExtras.volumes) }}
       {{ "{{-" }} if and .Values.security .Values.security.tmpVolume .Values.security.tmpVolume.enabled {{ "}}" }}
       volumes:
         - name: tmp
@@ -287,7 +328,7 @@ spec:
 const networkPolicyTemplate = `apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: {{ "{{" }} include "{{ .Project.Name }}.fullname" . {{ "}}" }}-{{ .Name }}-default-deny
+  name: {{ "{{" }} include "{{ .Project.Name }}.resourceName" (list . "{{ .Name }}-default-deny") {{ "}}" }}
 spec:
   podSelector:
     matchLabels:
@@ -299,7 +340,12 @@ spec:
   ingress: []
   egress:
     - to:
-        - namespaceSelector: {}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
       ports:
         - protocol: UDP
           port: 53
@@ -310,22 +356,33 @@ spec:
 const serviceTemplate = `apiVersion: v1
 kind: Service
 metadata:
-  name: {{ "{{" }} include "{{ .Project.Name }}.fullname" . {{ "}}" }}-{{ .Service.Name }}
+  name: {{ "{{" }} include "{{ .Project.Name }}.resourceName" (list . "{{ .Service.Name }}") {{ "}}" }}
 spec:
   type: {{ .Service.Type | helmQuote }}
+{{- if .Service.Headless }}
+  clusterIP: None
+{{- end }}
   selector:
+{{- if .Service.Selector }}
+{{ toHelmYAMLIndent .Service.Selector 4 }}
+{{- else }}
     app.kubernetes.io/name: {{ .Service.Name }}
+{{- end }}
     app.kubernetes.io/instance: {{ "{{" }} .Release.Name {{ "}}" }}
   ports:
+{{- if .Service.Ports }}
+{{ toHelmYAMLIndent .Service.Ports 4 }}
+{{- else }}
     - port: {{ .Service.Port }}
       targetPort: {{ .Service.TargetPort }}
       protocol: {{ .Service.Protocol | helmQuote }}
+{{- end }}
 `
 
 const configMapTemplate = `apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: {{ "{{" }} include "{{ .Project.Name }}.fullname" . {{ "}}" }}-{{ .ConfigMap.Name }}
+  name: {{ "{{" }} include "{{ .Project.Name }}.resourceName" (list . "{{ .ConfigMap.Name }}") {{ "}}" }}
 data:
 {{ range $k, $v := .ConfigMap.Data }}  {{ helmQuote $k }}: {{ helmQuote $v }}
 {{ end }}
@@ -334,7 +391,7 @@ data:
 const ingressTemplate = `apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
-  name: {{ "{{" }} include "{{ .Project.Name }}.fullname" . {{ "}}" }}-{{ .Ingress.Name }}
+  name: {{ "{{" }} include "{{ .Project.Name }}.resourceName" (list . "{{ .Ingress.Name }}") {{ "}}" }}
 spec:
 {{- if .Ingress.Class }}
   ingressClassName: {{ .Ingress.Class | helmQuote }}
@@ -347,7 +404,7 @@ spec:
             pathType: Prefix
             backend:
               service:
-                name: {{ "{{" }} include "{{ .Project.Name }}.fullname" . {{ "}}" }}-{{ .Ingress.ServiceName | default .Ingress.Name }}
+                name: {{ "{{" }} include "{{ .Project.Name }}.resourceName" (list . "{{ .Ingress.ServiceName | default .Ingress.Name }}") {{ "}}" }}
                 port:
                   number: {{ .Ingress.Port }}
 `
@@ -361,7 +418,7 @@ spec:
   project: default
   source:
     repoURL: {{ printf "%q" .RepoURL }}
-    path: chart
+    path: {{ .ChartPath | yamlQuote }}
     targetRevision: HEAD
   destination:
     server: 'https://kubernetes.default.svc'
@@ -372,7 +429,7 @@ spec:
       selfHeal: true
 `
 
-const fluxHelmReleaseTemplate = `apiVersion: source.toolkit.fluxcd.io/v1beta2
+const fluxHelmReleaseTemplate = `apiVersion: source.toolkit.fluxcd.io/v1
 kind: GitRepository
 metadata:
   name: {{ .Project.Name }}
@@ -383,7 +440,7 @@ spec:
   ref:
     branch: main
 ---
-apiVersion: helm.toolkit.fluxcd.io/v2beta1
+apiVersion: helm.toolkit.fluxcd.io/v2
 kind: HelmRelease
 metadata:
   name: {{ .Project.Name }}
@@ -392,7 +449,7 @@ spec:
   interval: 5m
   chart:
     spec:
-      chart: chart
+      chart: {{ .ChartPath | yamlQuote }}
       sourceRef:
         kind: GitRepository
         name: {{ .Project.Name }}
@@ -403,7 +460,7 @@ spec:
 const cronJobTemplate = `apiVersion: batch/v1
 kind: CronJob
 metadata:
-  name: {{ "{{" }} include "{{ .Project.Name }}.fullname" . {{ "}}" }}-{{ .CronJob.Name }}
+  name: {{ "{{" }} include "{{ .Project.Name }}.resourceName" (list . "{{ .CronJob.Name }}") {{ "}}" }}
   labels:
     {{ "{{-" }} include "{{ .Project.Name }}.labels" . | nindent 4 {{ "}}" }}
 spec:
@@ -416,9 +473,13 @@ spec:
             app.kubernetes.io/name: {{ .CronJob.Name }}
             app.kubernetes.io/instance: {{ "{{" }} .Release.Name {{ "}}" }}
         spec:
-          {{ "{{-" }} if and .Values.serviceAccount .Values.serviceAccount.create {{ "}}" }}
-          serviceAccountName: {{ "{{" }} include "{{ .Project.Name }}.fullname" . {{ "}}" }}
-          {{ "{{-" }} end {{ "}}" }}
+          automountServiceAccountToken: false
+{{- with (podExtras .CronJob.PodExtras .Secure) }}
+{{ toHelmYAMLIndent . 10 }}
+{{- end }}
+{{- if not .CronJob.PodExtras.serviceAccountName }}
+          serviceAccountName: {{ "{{" }} include "{{ .Project.Name }}.serviceAccountName" . | quote {{ "}}" }}
+{{- end }}
           restartPolicy: OnFailure
 {{- if .Secure }}
           securityContext:
@@ -430,7 +491,10 @@ spec:
 {{- end }}
           containers:
             - name: {{ .CronJob.Container.Name | default .CronJob.Name | helmQuote }}
-              image: {{ "{{" }} $img := index .Values "{{ .CronJob.Name }}" "image" {{ "}}" }}{{ "{{" }} printf "%s:%s" $img.repository $img.tag | quote {{ "}}" }}
+              image: {{ "{{" }} $img := index .Values "{{ .CronJob.Name }}" "image" {{ "}}" }}{{ "{{" }} include "{{ .Project.Name }}.image" $img | quote {{ "}}" }}
+{{- if .CronJob.Container.Extras }}
+{{ toHelmYAMLIndent .CronJob.Container.Extras 14 }}
+{{- end }}
               imagePullPolicy: {{ "{{" }} (index .Values "{{ .CronJob.Name }}" "image").pullPolicy {{ "}}" }}
 {{- if .CronJob.Container.Command }}
               command:
@@ -459,7 +523,7 @@ spec:
                 limits:
                   cpu: {{ "{{" }} (index .Values "{{ .CronJob.Name }}" "resources" "limits" "cpu") {{ "}}" }}
                   memory: {{ "{{" }} (index .Values "{{ .CronJob.Name }}" "resources" "limits" "memory") {{ "}}" }}
-{{- if .Secure }}
+{{- if and .Secure (not .CronJob.Container.Extras.volumeMounts) }}
               {{ "{{-" }} if and .Values.security .Values.security.tmpVolume .Values.security.tmpVolume.enabled {{ "}}" }}
               volumeMounts:
                 - name: tmp
@@ -469,7 +533,10 @@ spec:
 {{- $secure := .Secure }}
 {{- range .CronJob.Sidecars }}
             - name: {{ .Name | helmQuote }}
-              image: {{ printf "%s:%s" (.Image | default "REPLACE_ME/image") (.Tag | default "latest") | helmQuote }}
+              image: {{ imageRef . | helmQuote }}
+{{- if .Extras }}
+{{ toHelmYAMLIndent .Extras 14 }}
+{{- end }}
               imagePullPolicy: IfNotPresent
 {{- if .Command }}
               command:
@@ -510,7 +577,7 @@ spec:
                 limits:
                   cpu: {{ .Resources.LimitsCPU | default "500m" | helmQuote }}
                   memory: {{ .Resources.LimitsMemory | default "512Mi" | helmQuote }}
-{{- if $secure }}
+{{- if and $secure (not .Extras.volumeMounts) }}
               {{ "{{-" }} if and .Values.security .Values.security.tmpVolume .Values.security.tmpVolume.enabled {{ "}}" }}
               volumeMounts:
                 - name: tmp
@@ -518,7 +585,7 @@ spec:
               {{ "{{-" }} end {{ "}}" }}
 {{- end }}
 {{- end }}
-{{- if .Secure }}
+{{- if and .Secure (not .CronJob.PodExtras.volumes) }}
           {{ "{{-" }} if and .Values.security .Values.security.tmpVolume .Values.security.tmpVolume.enabled {{ "}}" }}
           volumes:
             - name: tmp
@@ -532,7 +599,7 @@ const serviceAccountTemplate = `{{ "{{-" }} if and .Values.serviceAccount .Value
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: {{ "{{" }} include "{{ .Name }}.fullname" . {{ "}}" }}
+  name: {{ "{{" }} include "{{ .Name }}.serviceAccountName" . | quote {{ "}}" }}
   labels:
     {{ "{{-" }} include "{{ .Name }}.labels" . | nindent 4 {{ "}}" }}
   {{ "{{-" }} with .Values.serviceAccount.annotations {{ "}}" }}
@@ -549,11 +616,8 @@ metadata:
   name: {{ "{{" }} include "{{ .Name }}.fullname" . {{ "}}" }}
   labels:
     {{ "{{-" }} include "{{ .Name }}.labels" . | nindent 4 {{ "}}" }}
-rules:
-  # Add your rules here. By default, it has no permissions.
-  - apiGroups: [""]
-    resources: ["pods"]
-    verbs: ["get", "list", "watch"]
+# Add only the permissions your application actually needs.
+rules: []
 {{ "{{-" }} end {{ "}}" }}
 `
 
@@ -566,7 +630,7 @@ metadata:
     {{ "{{-" }} include "{{ .Name }}.labels" . | nindent 4 {{ "}}" }}
 subjects:
   - kind: ServiceAccount
-    name: {{ "{{" }} include "{{ .Name }}.fullname" . {{ "}}" }}
+    name: {{ "{{" }} include "{{ .Name }}.serviceAccountName" . | quote {{ "}}" }}
     namespace: {{ "{{" }} .Release.Namespace {{ "}}" }}
 roleRef:
   kind: Role

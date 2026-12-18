@@ -11,22 +11,26 @@ package dockerfile
 
 import (
 	"bufio"
+	"bytes"
+	"encoding/json"
 	"fmt"
-	"os"
 	"strconv"
 	"strings"
+
+	"github.com/KADHIRAVANEG/helmify/internal/safeio"
 
 	"github.com/KADHIRAVANEG/helmify/internal/model"
 )
 
 // Parse reads a single Dockerfile at path and builds a Project named
 // projectName (falls back to "app" if empty).
+//
+//nolint:gocyclo // Explicit per-field validation and conversion branches are regression-tested together.
 func Parse(path string, projectName string) (*model.Project, error) {
-	f, err := os.Open(path)
+	raw, err := safeio.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("reading Dockerfile %q: %w", path, err)
 	}
-	defer f.Close()
 
 	if projectName == "" {
 		projectName = "app"
@@ -41,8 +45,20 @@ func Parse(path string, projectName string) (*model.Project, error) {
 
 	var ports []model.Port
 	var pendingLine strings.Builder
+	var entrypoint, cmdDefault []string
+	seenFrom := false
+	type stageConfig struct {
+		container       model.Container
+		ports           []model.Port
+		entrypoint, cmd []string
+	}
+	stages := make(map[string]stageConfig)
+	stageName := ""
+	stageIndex := 0
+	stageCmdSet := false
 
-	scanner := bufio.NewScanner(f)
+	scanner := bufio.NewScanner(bytes.NewReader(raw))
+	scanner.Buffer(make([]byte, 4096), 1<<20)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if pendingLine.Len() == 0 && (line == "" || strings.HasPrefix(line, "#")) {
@@ -69,17 +85,54 @@ func Parse(path string, projectName string) (*model.Project, error) {
 
 		switch instr {
 		case "FROM":
-			// FROM <image>[:<tag>] [AS <name>] - validated as present, placeholder used below
+			if len(strings.Fields(rest)) == 0 {
+				return nil, fmt.Errorf("FROM requires an image")
+			}
+			if seenFrom {
+				saved := stageConfig{container: container, ports: ports, entrypoint: entrypoint, cmd: cmdDefault}
+				stages[strconv.Itoa(stageIndex)] = saved
+				if stageName != "" {
+					stages[strings.ToLower(stageName)] = saved
+				}
+				stageIndex++
+			}
+			fields := strings.Fields(rest)
+			if strings.HasPrefix(fields[0], "--platform=") {
+				fields = fields[1:]
+			}
+			if len(fields) == 0 {
+				return nil, fmt.Errorf("FROM requires an image")
+			}
+			container = model.Container{Name: projectName}
+			ports, entrypoint, cmdDefault = nil, nil, nil
+			if parent, exists := stages[strings.ToLower(fields[0])]; exists {
+				container = parent.container
+				container.Env = append([]model.EnvVar(nil), parent.container.Env...)
+				ports = append([]model.Port(nil), parent.ports...)
+				entrypoint = append([]string(nil), parent.entrypoint...)
+				cmdDefault = append([]string(nil), parent.cmd...)
+			}
+			stageCmdSet = false
+			stageName = ""
+			if len(fields) == 3 && strings.EqualFold(fields[1], "AS") {
+				stageName = fields[2]
+			}
+			seenFrom = true
 
 		case "EXPOSE":
 			for _, tok := range strings.Fields(rest) {
-				tok = strings.TrimSuffix(tok, "/tcp")
-				tok = strings.TrimSuffix(tok, "/udp")
+				proto := "TCP"
+				if port, protocol, ok := strings.Cut(tok, "/"); ok {
+					tok, proto = port, strings.ToUpper(protocol)
+					if proto != "TCP" && proto != "UDP" {
+						return nil, fmt.Errorf("invalid EXPOSE protocol %q", protocol)
+					}
+				}
 				if p, err := strconv.ParseInt(tok, 10, 32); err == nil && p > 0 && p <= 65535 {
 					ports = append(ports, model.Port{
-						Name:          "http",
+						Name:          fmt.Sprintf("port-%d-%s", p, strings.ToLower(proto)),
 						ContainerPort: int32(p),
-						Protocol:      "TCP",
+						Protocol:      proto,
 					})
 				} else {
 					return nil, fmt.Errorf("invalid EXPOSE port %q", tok)
@@ -87,33 +140,54 @@ func Parse(path string, projectName string) (*model.Project, error) {
 			}
 
 		case "ENV":
-			container.Env = append(container.Env, parseEnvLine(rest)...)
-
-		case "CMD":
-			cmd, args := parseExecForm(rest)
-			if cmd != nil {
-				if len(container.Command) > 0 {
-					// ENTRYPOINT was already set; CMD provides default args.
-					container.Args = append(cmd, args...)
-				} else {
-					container.Command = cmd
-					container.Args = args
+			for _, env := range parseEnvLine(rest) {
+				replaced := false
+				for i := range container.Env {
+					if container.Env[i].Name == env.Name {
+						container.Env[i] = env
+						replaced = true
+						break
+					}
+				}
+				if !replaced {
+					container.Env = append(container.Env, env)
 				}
 			}
 
-		case "ENTRYPOINT":
-			cmd, args := parseExecForm(rest)
-			if cmd != nil {
-				container.Command = cmd
-				// ENTRYPOINT takes precedence over any CMD-derived args
-				// already set - clear stale CMD args so they don't get
-				// silently appended to the wrong entrypoint.
-				container.Args = args
+		case "CMD", "ENTRYPOINT":
+			command, args, err := parseExec(rest)
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", instr, err)
 			}
+			parts := append(command, args...)
+			if instr == "ENTRYPOINT" {
+				if !stageCmdSet {
+					cmdDefault = nil
+				}
+				entrypoint = parts
+			} else {
+				cmdDefault = parts
+				stageCmdSet = true
+			}
+
 		}
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, fmt.Errorf("scanning Dockerfile: %w", err)
+	}
+
+	if pendingLine.Len() > 0 {
+		return nil, fmt.Errorf("unterminated Dockerfile continuation")
+	}
+	if !seenFrom {
+		return nil, fmt.Errorf("dockerfile requires a FROM instruction")
+	}
+	if len(entrypoint) > 0 {
+		container.Command = entrypoint
+		container.Args = cmdDefault
+	} else if len(cmdDefault) > 0 {
+		container.Command = cmdDefault[:1]
+		container.Args = cmdDefault[1:]
 	}
 
 	// The image built from this Dockerfile doesn't exist under a pushed
@@ -135,8 +209,20 @@ func Parse(path string, projectName string) (*model.Project, error) {
 			Type:       "ClusterIP",
 			Port:       ports[0].ContainerPort,
 			TargetPort: ports[0].ContainerPort,
-			Protocol:   "TCP",
+			Protocol:   ports[0].Protocol,
 		})
+	}
+
+	for i := range proj.Services {
+		var ports []model.Port
+		for _, w := range proj.Workloads {
+			if w.Name == proj.Services[i].Name {
+				ports = w.Container.Ports
+			}
+		}
+		for _, port := range ports {
+			proj.Services[i].Ports = append(proj.Services[i].Ports, model.ServicePort{Name: port.Name, Port: port.ContainerPort, TargetPort: port.ContainerPort, Protocol: port.Protocol})
+		}
 	}
 
 	return proj, nil
@@ -148,7 +234,11 @@ func Parse(path string, projectName string) (*model.Project, error) {
 // single-line instructions, which covers the vast majority of real
 // Dockerfiles for EXPOSE/ENV/CMD/ENTRYPOINT/FROM.
 func splitInstruction(line string) (instr string, rest string, ok bool) {
-	fields := strings.SplitN(line, " ", 2)
+	pos := strings.IndexAny(line, " \t")
+	if pos < 0 {
+		return "", "", false
+	}
+	fields := []string{line[:pos], strings.TrimSpace(line[pos:])}
 	if len(fields) < 2 {
 		return "", "", false
 	}
@@ -224,28 +314,20 @@ func splitEnvPairs(s string) []string {
 //
 //	CMD ["executable", "arg1", "arg2"]   (exec form, preferred)
 //	CMD command arg1 arg2                (shell form)
-func parseExecForm(rest string) (cmd []string, args []string) {
+func parseExec(rest string) ([]string, []string, error) {
 	rest = strings.TrimSpace(rest)
 	if strings.HasPrefix(rest, "[") {
-		inner := strings.TrimSuffix(strings.TrimPrefix(rest, "["), "]")
 		var parts []string
-		for _, p := range strings.Split(inner, ",") {
-			p = strings.TrimSpace(p)
-			p = strings.Trim(p, `"'`)
-			if p != "" {
-				parts = append(parts, p)
-			}
+		if err := json.Unmarshal([]byte(rest), &parts); err != nil {
+			return nil, nil, fmt.Errorf("invalid exec-form JSON: %w", err)
 		}
 		if len(parts) == 0 {
-			return nil, nil
+			return nil, nil, nil
 		}
-		return []string{parts[0]}, parts[1:]
+		return parts[:1], parts[1:], nil
 	}
-
-	// shell form
-	fields := strings.Fields(rest)
-	if len(fields) == 0 {
-		return nil, nil
+	if rest == "" {
+		return nil, nil, fmt.Errorf("empty command")
 	}
-	return []string{"/bin/sh", "-c"}, []string{strings.Join(fields, " ")}
+	return []string{"/bin/sh", "-c"}, []string{rest}, nil
 }

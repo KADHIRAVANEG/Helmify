@@ -29,6 +29,7 @@ type Resources struct {
 
 // Container represents a single container within a workload.
 type Container struct {
+	Extras    map[string]any
 	Name      string
 	Image     string
 	Tag       string
@@ -41,21 +42,36 @@ type Container struct {
 
 // Workload represents a Deployment/StatefulSet-like resource.
 type Workload struct {
-	Kind      string // "Deployment", "StatefulSet", etc. Defaults to "Deployment".
-	Name      string
-	Replicas  int32
-	Labels    map[string]string
-	Container Container
-	Sidecars  []Container
+	Kind                 string // "Deployment", "StatefulSet", etc. Defaults to "Deployment".
+	Name                 string
+	Replicas             int32
+	Labels               map[string]string
+	PodLabels            map[string]string
+	ServiceName          string
+	VolumeClaimTemplates []any
+	PodExtras            map[string]any
+	Container            Container
+	Sidecars             []Container
 }
 
 // Service represents a k8s Service to expose a Workload.
 type Service struct {
 	Name       string
 	Type       string // ClusterIP, NodePort, LoadBalancer
+	Selector   map[string]string
+	Ports      []ServicePort
+	Headless   bool
 	Port       int32
 	TargetPort int32
 	Protocol   string
+}
+
+// ServicePort retains every source Service port and named target reference.
+type ServicePort struct {
+	Name       string `yaml:"name,omitempty"`
+	Port       int32  `yaml:"port"`
+	TargetPort any    `yaml:"targetPort"`
+	Protocol   string `yaml:"protocol"`
 }
 
 // ConfigMap represents non-secret configuration data.
@@ -76,6 +92,7 @@ type Ingress struct {
 
 // CronJob represents a scheduled Kubernetes batch job.
 type CronJob struct {
+	PodExtras map[string]any
 	Name      string
 	Schedule  string
 	Container Container

@@ -5,13 +5,17 @@ package compose
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"sort"
 	"strconv"
 	"strings"
 
+	"github.com/KADHIRAVANEG/helmify/internal/safeio"
+
 	"github.com/KADHIRAVANEG/helmify/internal/model"
 	goyaml "gopkg.in/yaml.v3"
+	"k8s.io/apimachinery/pkg/api/resource"
 )
 
 // rawCompose is a loose representation of a docker-compose file.
@@ -29,7 +33,7 @@ type rawService struct {
 }
 
 type rawDeploy struct {
-	Replicas  int                `yaml:"replicas"`
+	Replicas  *int               `yaml:"replicas"`
 	Resources rawDeployResources `yaml:"resources"`
 }
 
@@ -45,14 +49,23 @@ type rawResourceSpec struct {
 
 // Parse reads composePath and builds a Project. projectName defaults to
 // the "name:" field if present, else the caller-supplied fallback.
+//
+//nolint:gocyclo // Explicit per-field validation and conversion branches are regression-tested together.
 func Parse(composePath string, projectName string) (*model.Project, error) {
-	raw, err := os.ReadFile(composePath)
+	raw, err := safeio.ReadFile(composePath)
 	if err != nil {
 		return nil, fmt.Errorf("reading compose file %q: %w", composePath, err)
 	}
 
 	var rc rawCompose
-	if err := goyaml.Unmarshal(raw, &rc); err != nil {
+	documents := 0
+	if err := safeio.DecodeYAML(raw, func(n *goyaml.Node) error {
+		documents++
+		if documents > 1 {
+			return fmt.Errorf("compose input must contain one document")
+		}
+		return n.Decode(&rc)
+	}); err != nil {
 		return nil, fmt.Errorf("parsing compose YAML: %w", err)
 	}
 
@@ -60,6 +73,23 @@ func Parse(composePath string, projectName string) (*model.Project, error) {
 		return nil, fmt.Errorf("no services found in %s", composePath)
 	}
 
+	var rawMap map[string]any
+	if err := goyaml.Unmarshal(raw, &rawMap); err != nil {
+		return nil, err
+	}
+	if services, ok := rawMap["services"].(map[string]any); ok {
+		for name, service := range services {
+			if fields, ok := service.(map[string]any); ok {
+				for field := range fields {
+					switch field {
+					case "image", "ports", "environment", "command", "deploy":
+					default:
+						fmt.Fprintf(os.Stderr, "warning: service %q: field %q is not converted\n", name, field)
+					}
+				}
+			}
+		}
+	}
 	proj := &model.Project{Name: projectName}
 
 	serviceNames := make([]string, 0, len(rc.Services))
@@ -76,9 +106,9 @@ func Parse(composePath string, projectName string) (*model.Project, error) {
 			Name:     sanitized,
 			Replicas: 1,
 		}
-		if svc.Deploy.Replicas > 0 {
-			replicas, ok := model.ToInt32(svc.Deploy.Replicas)
-			if !ok {
+		if svc.Deploy.Replicas != nil {
+			replicas, ok := model.ToInt32(*svc.Deploy.Replicas)
+			if !ok || replicas < 0 {
 				return nil, fmt.Errorf("service %q: replica count out of range", name)
 			}
 			w.Replicas = replicas
@@ -96,14 +126,14 @@ func Parse(composePath string, projectName string) (*model.Project, error) {
 		container.Resources = parseResources(svc.Deploy.Resources)
 
 		for _, p := range svc.Ports {
-			containerPort, _, ok := parsePort(p)
+			containerPort, _, proto, ok := parsePortDetails(p)
 			if !ok {
 				return nil, fmt.Errorf("service %q: invalid port %v", name, p)
 			}
 			container.Ports = append(container.Ports, model.Port{
-				Name:          "http",
+				Name:          fmt.Sprintf("port-%d-%s", containerPort, strings.ToLower(proto)),
 				ContainerPort: containerPort,
-				Protocol:      "TCP",
+				Protocol:      proto,
 			})
 		}
 
@@ -118,8 +148,20 @@ func Parse(composePath string, projectName string) (*model.Project, error) {
 				Type:       "ClusterIP",
 				Port:       container.Ports[0].ContainerPort,
 				TargetPort: container.Ports[0].ContainerPort,
-				Protocol:   "TCP",
+				Protocol:   container.Ports[0].Protocol,
 			})
+		}
+	}
+
+	for i := range proj.Services {
+		var ports []model.Port
+		for _, w := range proj.Workloads {
+			if w.Name == proj.Services[i].Name {
+				ports = w.Container.Ports
+			}
+		}
+		for _, port := range ports {
+			proj.Services[i].Ports = append(proj.Services[i].Ports, model.ServicePort{Name: port.Name, Port: port.ContainerPort, TargetPort: port.ContainerPort, Protocol: port.Protocol})
 		}
 	}
 
@@ -132,42 +174,88 @@ func Parse(composePath string, projectName string) (*model.Project, error) {
 //
 // Returns (containerPort, hostPort, ok).
 func parsePort(p any) (int32, int32, bool) {
+	target, published, _, ok := parsePortDetails(p)
+	return target, published, ok
+}
+
+//nolint:gocyclo // Explicit per-field validation and conversion branches are regression-tested together.
+func parsePortDetails(p any) (int32, int32, string, bool) {
+	protocol := "TCP"
+	number := func(v any) (int32, bool) {
+		if text, ok := v.(string); ok {
+			n, err := strconv.ParseInt(text, 10, 32)
+			return int32(n), err == nil && n > 0 && n <= 65535
+		}
+		n, ok := model.ToInt32(v)
+		return n, ok && n > 0 && n <= 65535
+	}
+	var target, published int32
+	var ok bool
 	switch v := p.(type) {
 	case string:
-		parts := strings.Split(v, ":")
-		if len(parts) == 2 {
-			host, err1 := strconv.ParseInt(parts[0], 10, 32)
-			cont, err2 := strconv.ParseInt(parts[1], 10, 32)
-			if err1 == nil && err2 == nil && host > 0 && host <= 65535 && cont > 0 && cont <= 65535 {
-				return int32(cont), int32(host), true
+		text := v
+		if strings.Contains(text, "/") {
+			parts := strings.Split(text, "/")
+			if len(parts) != 2 {
+				return 0, 0, "", false
 			}
+			text, protocol = parts[0], strings.ToUpper(parts[1])
 		}
-		if len(parts) == 1 {
-			cont, err := strconv.ParseInt(parts[0], 10, 32)
-			if err == nil && cont > 0 && cont <= 65535 {
-				return int32(cont), int32(cont), true
+		// Brackets protect an IPv6 host address from colon splitting.
+		if strings.HasPrefix(text, "[") {
+			end := strings.Index(text, "]:")
+			if end < 0 || net.ParseIP(text[1:end]) == nil {
+				return 0, 0, "", false
+			}
+			text = text[end+2:]
+		} else if strings.Count(text, ":") == 2 {
+			host, rest, _ := strings.Cut(text, ":")
+			if net.ParseIP(host) == nil {
+				return 0, 0, "", false
+			}
+			text = rest
+		}
+		parts := strings.Split(text, ":")
+		if len(parts) < 1 || len(parts) > 2 {
+			return 0, 0, "", false
+		}
+		target, ok = number(parts[len(parts)-1])
+		if !ok {
+			return 0, 0, "", false
+		}
+		published = target
+		if len(parts) == 2 {
+			published, ok = number(parts[0])
+			if !ok {
+				return 0, 0, "", false
 			}
 		}
 	case map[string]any:
-		target, ok := model.ToInt32(v["target"])
+		target, ok = number(v["target"])
 		if !ok {
-			return 0, 0, false
+			return 0, 0, "", false
 		}
-		published := target
+		published = target
 		if value, exists := v["published"]; exists {
-			published, ok = model.ToInt32(value)
+			published, ok = number(value)
 			if !ok {
-				return 0, 0, false
+				return 0, 0, "", false
 			}
 		}
-		if published == 0 {
-			published = target
+		if value, exists := v["protocol"]; exists {
+			protocol = strings.ToUpper(fmt.Sprint(value))
 		}
-		if target > 0 && target <= 65535 && published > 0 && published <= 65535 {
-			return target, published, true
+	default:
+		target, ok = number(p)
+		if !ok {
+			return 0, 0, "", false
 		}
+		published = target
 	}
-	return 0, 0, false
+	if protocol != "TCP" && protocol != "UDP" && protocol != "SCTP" {
+		return 0, 0, "", false
+	}
+	return target, published, protocol, true
 }
 
 // parseEnvironment handles both compose environment shapes:
@@ -240,9 +328,9 @@ func parseResources(r rawDeployResources) model.Resources {
 // cpuToK8s converts compose's fractional-core notation ("0.5") into
 // Kubernetes millicpu notation ("500m").
 func cpuToK8s(cpus string) string {
-	f, err := strconv.ParseFloat(cpus, 64)
-	if err != nil {
+	quantity, err := resource.ParseQuantity(cpus)
+	if err != nil || quantity.Sign() < 0 || quantity.Cmp(resource.MustParse("1000000000")) > 0 {
 		return cpus
 	}
-	return fmt.Sprintf("%dm", int(f*1000))
+	return fmt.Sprintf("%dm", quantity.MilliValue())
 }

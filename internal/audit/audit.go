@@ -4,17 +4,21 @@ package audit
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"io"
 	"io/fs"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/KADHIRAVANEG/helmify/internal/model"
+	"github.com/KADHIRAVANEG/helmify/internal/safeio"
+
 	goyaml "gopkg.in/yaml.v3"
+	klabels "k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/selection"
 )
 
 // Finding represents the result of one security check on a resource.
@@ -35,6 +39,8 @@ type Report struct {
 
 // Run walks targetDir for *.yaml / *.yml files and evaluates CIS-aligned
 // Kubernetes security controls on Workloads, CronJobs, and NetworkPolicies.
+//
+//nolint:gocyclo // Explicit per-field validation and conversion branches are regression-tested together.
 func Run(targetDir string) (*Report, error) {
 	info, err := os.Stat(targetDir)
 	if err != nil {
@@ -48,18 +54,21 @@ func Run(targetDir string) (*Report, error) {
 	if _, err := os.Stat(filepath.Join(targetDir, "Chart.yaml")); err == nil {
 		// Evaluate the manifests Helm actually produces, including values,
 		// conditionals and helpers, rather than guessing at template syntax.
-		abs, err := filepath.Abs(targetDir)
-		if err != nil {
-			return nil, err
+		abs, absErr := filepath.Abs(targetDir)
+		if absErr != nil {
+			return nil, absErr
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		cmd := exec.CommandContext(ctx, "helm", "template", "helmify-audit", abs)
-		var stderr strings.Builder
+		cmd := exec.CommandContext(ctx, "helm", "template", "helmify-audit", abs) // #nosec G204 -- fixed executable/arguments, absolute chart path, no shell.
+		var stderr limitedBuffer
 		cmd.Stderr = &stderr
-		raw, err := cmd.Output()
+		var stdout limitedBuffer
+		cmd.Stdout = &stdout
+		err = cmd.Run()
+		raw := stdout.Bytes()
 		if err != nil {
-			return nil, fmt.Errorf("rendering Helm chart (helm is required): %w: %s", err, stderr.String())
+			return nil, fmt.Errorf("rendering Helm chart (helm is required): %w: %s", err, string(stderr.Bytes()))
 		}
 		docs, err = decodeYAML(raw)
 		if err != nil {
@@ -68,7 +77,13 @@ func Run(targetDir string) (*Report, error) {
 	} else if !os.IsNotExist(err) {
 		return nil, err
 	} else {
-		err := filepath.WalkDir(targetDir, func(path string, d fs.DirEntry, walkErr error) error {
+		root, err := os.OpenRoot(targetDir)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = root.Close() }()
+		total, count := 0, 0
+		err = fs.WalkDir(root.FS(), ".", func(path string, d fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
 				return walkErr
 			}
@@ -79,13 +94,21 @@ func Run(targetDir string) (*Report, error) {
 			if ext != ".yaml" && ext != ".yml" {
 				return nil
 			}
-			raw, err := os.ReadFile(path)
-			if err != nil {
-				return err
+			count++
+			if count > safeio.MaxDocuments {
+				return fmt.Errorf("too many input files")
 			}
-			parsed, err := decodeYAML(raw)
-			if err != nil {
-				return fmt.Errorf("parsing %s: %w", path, err)
+			raw, readErr := safeio.Read(root, path)
+			total += len(raw)
+			if total > safeio.MaxTotalBytes {
+				return fmt.Errorf("audit input exceeds total byte limit")
+			}
+			if readErr != nil {
+				return readErr
+			}
+			parsed, parseErr := decodeYAML(raw)
+			if parseErr != nil {
+				return fmt.Errorf("parsing %s: %w", path, parseErr)
 			}
 			docs = append(docs, parsed...)
 			return nil
@@ -118,13 +141,7 @@ func Run(targetDir string) (*Report, error) {
 	}
 	protected := true
 	for _, workload := range workloads {
-		covered := false
-		for _, policy := range policies {
-			if policyCovers(policy, workload) {
-				covered = true
-				break
-			}
-		}
+		covered := policiesProtect(policies, workload)
 		if !covered {
 			protected = false
 		}
@@ -157,106 +174,275 @@ type rawDoc struct {
 }
 
 func decodeYAML(raw []byte) ([]rawDoc, error) {
-	dec := goyaml.NewDecoder(strings.NewReader(string(raw)))
 	var docs []rawDoc
-	for {
+	err := safeio.DecodeYAML(raw, func(n *goyaml.Node) error {
 		var doc rawDoc
-		if err := dec.Decode(&doc); err != nil {
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			return nil, err
+		if err := n.Decode(&doc); err != nil {
+			return err
 		}
 		if doc.Kind != "" {
 			docs = append(docs, doc)
 		}
-	}
-	return docs, nil
+		return nil
+	})
+	return docs, err
 }
 
-// A policy must select the workload in the same namespace and isolate both
-// directions. An allow-all rule must never count as isolation.
-func policyCovers(policy, workload rawDoc) bool {
-	if policy.Metadata.Namespace != workload.Metadata.Namespace {
-		return false
+// policiesProtect evaluates all policies selecting this workload: Kubernetes
+// unions their permissions, so a second allow-all policy defeats a deny policy.
+//
+//nolint:gocyclo // Explicit per-field validation and conversion branches are regression-tested together.
+func policiesProtect(policies []rawDoc, workload rawDoc) bool {
+	ingress, egress := false, false
+	for _, policy := range policies {
+		if namespace(policy.Metadata.Namespace) != namespace(workload.Metadata.Namespace) {
+			continue
+		}
+		selector, ok := policy.Spec["podSelector"].(map[string]any)
+		if !ok {
+			return false
+		}
+		selected, err := selectorMatches(selector, podLabels(workload))
+		if err != nil {
+			return false
+		}
+		if !selected {
+			continue
+		}
+		types, explicit := policy.Spec["policyTypes"].([]any)
+		in, out := false, false
+		if !explicit || len(types) == 0 {
+			in = true
+			_, out = policy.Spec["egress"]
+		} else {
+			for _, typ := range types {
+				in = in || typ == "Ingress"
+				out = out || typ == "Egress"
+			}
+		}
+		if in {
+			ingress = true
+			if !restrictedRules(policy.Spec["ingress"], "from") {
+				return false
+			}
+		}
+		if out {
+			egress = true
+			if !restrictedRules(policy.Spec["egress"], "to") {
+				return false
+			}
+		}
 	}
-	selector, ok := policy.Spec["podSelector"].(map[string]any)
+	return ingress && egress
+}
+
+func namespace(value string) string {
+	if value == "" {
+		return "default"
+	}
+	return value
+}
+
+func podLabels(doc rawDoc) map[string]string {
+	if doc.Kind == "Pod" {
+		return doc.Metadata.Labels
+	}
+	spec := doc.Spec
+	if doc.Kind == "CronJob" {
+		jt, _ := spec["jobTemplate"].(map[string]any)
+		spec, _ = jt["spec"].(map[string]any)
+	}
+	tmpl, _ := spec["template"].(map[string]any)
+	meta, _ := tmpl["metadata"].(map[string]any)
+	raw, _ := meta["labels"].(map[string]any)
+	labels := make(map[string]string)
+	for key, val := range raw {
+		labels[key], _ = val.(string)
+	}
+	return labels
+}
+
+//nolint:gocyclo // Explicit per-field validation and conversion branches are regression-tested together.
+func selectorMatches(selector map[string]any, labels map[string]string) (bool, error) {
+	sel := klabels.NewSelector()
+	for field, raw := range selector {
+		switch field {
+		case "matchLabels":
+			values, ok := raw.(map[string]any)
+			if !ok {
+				return false, fmt.Errorf("invalid matchLabels")
+			}
+			for key, value := range values {
+				text, ok := value.(string)
+				if !ok {
+					return false, fmt.Errorf("invalid label value")
+				}
+				requirement, err := klabels.NewRequirement(key, selection.Equals, []string{text})
+				if err != nil {
+					return false, err
+				}
+				sel = sel.Add(*requirement)
+			}
+		case "matchExpressions":
+			expressions, ok := raw.([]any)
+			if !ok {
+				return false, fmt.Errorf("invalid matchExpressions")
+			}
+			for _, item := range expressions {
+				expr, ok := item.(map[string]any)
+				if !ok {
+					return false, fmt.Errorf("invalid selector expression")
+				}
+				key, _ := expr["key"].(string)
+				operator, _ := expr["operator"].(string)
+				var values []string
+				if raw, exists := expr["values"]; exists {
+					items, valuesOK := raw.([]any)
+					if !valuesOK {
+						return false, fmt.Errorf("invalid selector values")
+					}
+					for _, value := range items {
+						text, textOK := value.(string)
+						if !textOK {
+							return false, fmt.Errorf("invalid selector value")
+						}
+						values = append(values, text)
+					}
+				}
+				ops := map[string]selection.Operator{"In": selection.In, "NotIn": selection.NotIn, "Exists": selection.Exists, "DoesNotExist": selection.DoesNotExist}
+				op, ok := ops[operator]
+				if !ok {
+					return false, fmt.Errorf("invalid selector operator")
+				}
+				requirement, err := klabels.NewRequirement(key, op, values)
+				if err != nil {
+					return false, err
+				}
+				sel = sel.Add(*requirement)
+			}
+		default:
+			return false, fmt.Errorf("unknown selector field %s", field)
+		}
+	}
+	return sel.Matches(klabels.Set(labels)), nil
+}
+
+func selectorConstrained(selector map[string]any) bool {
+	matches, _ := selector["matchLabels"].(map[string]any)
+	expressions, _ := selector["matchExpressions"].([]any)
+	return len(matches) > 0 || len(expressions) > 0
+}
+
+//nolint:gocyclo // Explicit per-field validation and conversion branches are regression-tested together.
+func restrictedRules(raw any, peerKey string) bool {
+	if raw == nil {
+		return true
+	}
+	rules, ok := raw.([]any)
 	if !ok {
 		return false
 	}
-	labels := workload.Metadata.Labels
-	if workload.Kind != "Pod" {
-		spec := workload.Spec
-		if workload.Kind == "CronJob" {
-			jt, _ := spec["jobTemplate"].(map[string]any)
-			spec, _ = jt["spec"].(map[string]any)
-		}
-		tmpl, _ := spec["template"].(map[string]any)
-		meta, _ := tmpl["metadata"].(map[string]any)
-		raw, _ := meta["labels"].(map[string]any)
-		labels = make(map[string]string)
-		for key, val := range raw {
-			labels[key], _ = val.(string)
-		}
-	}
-	if len(selector) > 0 {
-		matches, ok := selector["matchLabels"].(map[string]any)
-		if !ok || len(selector) != 1 {
+	for _, item := range rules {
+		rule, ruleOK := item.(map[string]any)
+		if !ruleOK {
 			return false
 		}
-		for key, val := range matches {
-			if actual, exists := labels[key]; !exists || actual != val {
+		portsRestricted := false
+		if value, exists := rule["ports"]; exists {
+			ports, portsOK := value.([]any)
+			if !portsOK && value != nil {
 				return false
 			}
-		}
-	}
-	types, _ := policy.Spec["policyTypes"].([]any)
-	ingress, egress := false, false
-	for _, kind := range types {
-		ingress = ingress || kind == "Ingress"
-		egress = egress || kind == "Egress"
-	}
-	if !ingress || !egress {
-		return false
-	}
-	for direction, peerKey := range map[string]string{"ingress": "from", "egress": "to"} {
-		if raw, exists := policy.Spec[direction]; exists && raw != nil {
-			rules, ok := raw.([]any)
-			if !ok {
-				return false
-			}
-			for _, item := range rules {
-				rule, ok := item.(map[string]any)
-				if !ok {
+			portsRestricted = len(ports) > 0
+			for _, item := range ports {
+				port, portOK := item.(map[string]any)
+				if !portOK {
 					return false
 				}
-				peers, _ := rule[peerKey].([]any)
-				ports, _ := rule["ports"].([]any)
-				if len(peers) == 0 && len(ports) == 0 {
-					return false
+				p, exists := port["port"]
+				if !exists {
+					portsRestricted = false
+					continue
 				}
-				// An empty peer selector matches every pod. Require a port
-				// restriction in that case (as in the generated DNS rule).
-				for _, peer := range peers {
-					pm, _ := peer.(map[string]any)
-					if len(pm) == 0 && len(ports) == 0 {
+				switch n := p.(type) {
+				case string:
+					if n == "" {
 						return false
 					}
-					for _, field := range []string{"namespaceSelector", "podSelector"} {
-						if value, exists := pm[field]; exists {
-							m, _ := value.(map[string]any)
-							if len(m) == 0 && len(pm) == 1 && len(ports) == 0 {
-								return false
-							}
+				default:
+					v, numberOK := model.ToInt32(n)
+					if !numberOK || v < 1 || v > 65535 {
+						return false
+					}
+					if end, exists := port["endPort"]; exists {
+						last, endOK := model.ToInt32(end)
+						if !endOK || last < v || last > 65535 {
+							return false
+						}
+						if v == 1 && last == 65535 {
+							portsRestricted = false
 						}
 					}
 				}
 			}
 		}
+		peers, ok := rule[peerKey].([]any)
+		if rule[peerKey] != nil && !ok {
+			return false
+		}
+		peersRestricted := len(peers) > 0
+		for _, item := range peers {
+			peer, ok := item.(map[string]any)
+			if !ok {
+				return false
+			}
+			constrained := false
+			for key, value := range peer {
+				switch key {
+				case "ipBlock":
+					block, ok := value.(map[string]any)
+					if !ok {
+						return false
+					}
+					cidr, ok := block["cidr"].(string)
+					if !ok {
+						return false
+					}
+					prefix, err := netip.ParsePrefix(cidr)
+					// Broad internet/private network ranges are not evidence of
+					// application isolation, even when another policy denies.
+					if err != nil || prefix.Bits() < 16 || prefix.Addr().Is6() && prefix.Bits() < 48 {
+						return false
+					}
+					constrained = true
+				case "podSelector", "namespaceSelector":
+					selector, ok := value.(map[string]any)
+					if !ok {
+						return false
+					}
+					if _, err := selectorMatches(selector, nil); err != nil {
+						return false
+					}
+					if selectorConstrained(selector) {
+						constrained = true
+					}
+
+				default:
+					return false
+				}
+			}
+			if !constrained {
+				peersRestricted = false
+			}
+		}
+		if !portsRestricted && !peersRestricted {
+			return false
+		}
 	}
 	return true
 }
 
+//nolint:gocyclo // Explicit per-field validation and conversion branches are regression-tested together.
 func auditWorkload(doc rawDoc) []Finding {
 	resName := fmt.Sprintf("%s/%s", doc.Kind, doc.Metadata.Name)
 	podSpec := extractPodSpec(doc)
@@ -266,30 +452,7 @@ func auditWorkload(doc rawDoc) []Finding {
 
 	var findings []Finding
 
-	// Pod-level checks: runAsNonRoot & seccompProfile
 	podSC, _ := podSpec["securityContext"].(map[string]any)
-	runAsNonRoot, _ := podSC["runAsNonRoot"].(bool)
-	findings = append(findings, Finding{
-		Resource: resName,
-		Check:    "runAsNonRoot",
-		Passed:   runAsNonRoot,
-		Message:  boolMsg(runAsNonRoot, "pod securityContext.runAsNonRoot is true", "pod securityContext.runAsNonRoot is not set to true"),
-	})
-
-	seccompOK := false
-	if sp, ok := podSC["seccompProfile"].(map[string]any); ok {
-		if t, _ := sp["type"].(string); t == "RuntimeDefault" || t == "Localhost" {
-			seccompOK = true
-		}
-	}
-	findings = append(findings, Finding{
-		Resource: resName,
-		Check:    "seccompProfile",
-		Passed:   seccompOK,
-		Message:  boolMsg(seccompOK, "seccompProfile is RuntimeDefault/Localhost", "seccompProfile is not configured"),
-	})
-
-	// Inspect every container, including init and ephemeral containers.
 	containers, _ := podSpec["containers"].([]any)
 	if len(containers) == 0 {
 		findings = append(findings, Finding{Resource: resName, Check: "containers", Message: "no containers found"})
@@ -298,6 +461,49 @@ func auditWorkload(doc rawDoc) []Finding {
 		extra, _ := podSpec[key].([]any)
 		containers = append(containers, extra...)
 	}
+	nonRoot, seccomp := len(containers) > 0, len(containers) > 0
+	for _, item := range containers {
+		container, ok := item.(map[string]any)
+		if !ok {
+			nonRoot, seccomp = false, false
+			continue
+		}
+		sc, _ := container["securityContext"].(map[string]any)
+		inherit := func(key string) any {
+			if value, exists := sc[key]; exists {
+				return value
+			}
+			return podSC[key]
+		}
+		nr, _ := inherit("runAsNonRoot").(bool)
+		uid := inherit("runAsUser")
+		if uid != nil {
+			if n, ok := model.ToInt32(uid); !ok || n <= 0 {
+				nr = false
+			}
+		}
+		nonRoot = nonRoot && nr
+		profile, _ := inherit("seccompProfile").(map[string]any)
+		profileOK := profile["type"] == "RuntimeDefault"
+		if profile["type"] == "Localhost" {
+			path, _ := profile["localhostProfile"].(string)
+			profileOK = path != "" && filepath.IsLocal(path)
+		}
+		seccomp = seccomp && profileOK
+	}
+	findings = append(findings,
+		Finding{Resource: resName, Check: "runAsNonRoot", Passed: nonRoot, Message: boolMsg(nonRoot, "every container has an effective non-root context", "missing or unsafe effective non-root context")},
+		Finding{Resource: resName, Check: "seccompProfile", Passed: seccomp, Message: boolMsg(seccomp, "every container has an effective seccomp profile", "missing or unsafe effective seccomp profile")},
+	)
+	volumes, _ := podSpec["volumes"].([]any)
+	for _, item := range volumes {
+		if volume, ok := item.(map[string]any); ok {
+			if _, exists := volume["hostPath"]; exists {
+				findings = append(findings, Finding{Resource: resName, Check: "hostPath", Message: "hostPath volume exposes host filesystem"})
+			}
+		}
+	}
+
 	for _, field := range []string{"hostNetwork", "hostPID", "hostIPC"} {
 		if enabled, _ := podSpec[field].(bool); enabled {
 			findings = append(findings, Finding{Resource: resName, Check: field, Message: field + " must not be true"})
@@ -369,7 +575,7 @@ func auditWorkload(doc rawDoc) []Finding {
 		if res, ok := c["resources"].(map[string]any); ok {
 			req, hasReq := res["requests"].(map[string]any)
 			lim, hasLim := res["limits"].(map[string]any)
-			resOK = hasReq && hasLim && hasCPUAndMemory(req) && hasCPUAndMemory(lim)
+			resOK = hasReq && hasLim && model.ValidResources(req, lim, true) == nil
 		}
 		findings = append(findings, Finding{
 			Resource: target,
@@ -405,12 +611,14 @@ func boolMsg(ok bool, passMsg, failMsg string) string {
 	return failMsg
 }
 
-func hasCPUAndMemory(resources map[string]any) bool {
-	for _, key := range []string{"cpu", "memory"} {
-		val, ok := resources[key]
-		if !ok || val == nil || strings.TrimSpace(fmt.Sprint(val)) == "" {
-			return false
-		}
+// limitedBuffer prevents Helm rendering from allocating unbounded output.
+type limitedBuffer struct{ data []byte }
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	if len(b.data)+len(p) > safeio.MaxBytes {
+		return 0, fmt.Errorf("helm output exceeds byte limit")
 	}
-	return true
+	b.data = append(b.data, p...)
+	return len(p), nil
 }
+func (b *limitedBuffer) Bytes() []byte { return b.data }

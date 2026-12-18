@@ -1,6 +1,9 @@
 package dockerfile
 
 import (
+	"reflect"
+	"strings"
+
 	"os"
 	"path/filepath"
 	"testing"
@@ -52,5 +55,59 @@ func TestParse_RejectsInvalidExposePorts(t *testing.T) {
 		if _, err := Parse(path, "test"); err == nil {
 			t.Errorf("invalid port accepted: %s", port)
 		}
+	}
+}
+
+func TestParsePreservesExecJSONAndFinalStage(t *testing.T) {
+	for _, instructions := range []string{
+		"ENTRYPOINT [\"runner\", \"fixed\"]\nCMD [\"a,b\", \"\", \"say \\\"hello\\\"\"]\n",
+		"CMD [\"a,b\", \"\", \"say \\\"hello\\\"\"]\nENTRYPOINT [\"runner\", \"fixed\"]\n",
+	} {
+		input := "FROM build AS builder\nENV BUILD_ONLY=yes\nEXPOSE 9999\nCMD [\"bad\"]\nFROM alpine\nEXPOSE 53/udp 8080\n" + instructions
+		path := filepath.Join(t.TempDir(), "Dockerfile")
+		if err := os.WriteFile(path, []byte(input), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		proj, err := Parse(path, "app")
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := proj.Workloads[0].Container
+		if !reflect.DeepEqual(c.Command, []string{"runner", "fixed"}) || !reflect.DeepEqual(c.Args, []string{"a,b", "", `say "hello"`}) {
+			t.Fatalf("changed command: %q %q", c.Command, c.Args)
+		}
+		if len(c.Env) != 0 || len(c.Ports) != 2 || c.Ports[0].Protocol != "UDP" || c.Ports[0].Name == c.Ports[1].Name {
+			t.Fatalf("incorrect final stage: %+v", c)
+		}
+		if len(proj.Services[0].Ports) != 2 || proj.Services[0].Ports[0].Protocol != "UDP" {
+			t.Fatal("service lost ports/protocol")
+		}
+	}
+}
+
+func TestParseRejectsMalformedExecAndLongLines(t *testing.T) {
+	for _, input := range []string{"FROM alpine\nCMD [\"bad\",]\n", "FROM alpine\nCMD " + strings.Repeat("x", 1<<20), "CMD [\"no-from\"]\n"} {
+		path := filepath.Join(t.TempDir(), "Dockerfile")
+		if err := os.WriteFile(path, []byte(input), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Parse(path, "app"); err == nil {
+			t.Fatal("invalid Dockerfile accepted")
+		}
+	}
+}
+
+func TestParseInheritsNamedStage(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "Dockerfile")
+	if err := os.WriteFile(path, []byte("FROM alpine AS base\nENV MODE=base\nEXPOSE 53/udp\nCMD [\"echo\",\"base\"]\nFROM base\nENV MODE=final\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	proj, err := Parse(path, "app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := proj.Workloads[0].Container
+	if len(c.Env) != 1 || c.Env[0].Value != "final" || len(c.Ports) != 1 || len(c.Command) == 0 {
+		t.Fatalf("stage inheritance broken: %+v", c)
 	}
 }

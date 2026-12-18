@@ -3,9 +3,11 @@ package yaml
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
+//nolint:gocyclo // Regression scenario checks related output invariants together.
 func TestParse_WorkloadsAndResources(t *testing.T) {
 	dir := t.TempDir()
 
@@ -118,5 +120,76 @@ func TestParse_MalformedYAMLReturnsError(t *testing.T) {
 
 	if _, err := Parse(dir, "testapp"); err == nil {
 		t.Fatal("expected error for malformed YAML, got nil")
+	}
+}
+
+func TestParseReportsDroppedFieldsAndRejectsInvalidNumbers(t *testing.T) {
+	manifest := `apiVersion: apps/v1
+kind: Deployment
+metadata: {name: web, annotations: {example: value}}
+spec:
+  replicas: 1
+  template:
+    spec:
+      serviceAccountName: existing
+      securityContext: {runAsNonRoot: true}
+      containers:
+        - name: web
+          image: nginx
+          readinessProbe: {tcpSocket: {port: 80}}
+          resources: {requests: {cpu: 1, memory: 128Mi}, limits: {cpu: 2, memory: 512Mi}}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata: {name: web}
+spec:
+  tls: [{hosts: [example.com], secretName: tls-cert}]
+  rules:
+    - host: example.com
+      http: {paths: [{path: /}, {path: /other}]}
+    - host: other.example.com
+`
+	dir := t.TempDir()
+	path := filepath.Join(dir, "input.yaml")
+	if err := os.WriteFile(path, []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	captured := filepath.Join(t.TempDir(), "warnings.txt")
+	f, err := os.Create(captured)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved := os.Stderr
+	os.Stderr = f
+	proj, parseErr := Parse(dir, "test")
+	os.Stderr = saved
+	if closeErr := f.Close(); closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	if parseErr != nil {
+		t.Fatal(parseErr)
+	}
+	raw, err := os.ReadFile(captured)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"metadata.annotations", "container.readinessProbe", "spec.tls", "spec.rules[1:]", "paths[1:]"} {
+		if !strings.Contains(string(raw), field) {
+			t.Errorf("missing conversion warning: %s", field)
+		}
+	}
+	if proj.Workloads[0].Container.Resources.RequestsCPU != "1" {
+		t.Fatal("numeric CPU dropped")
+	}
+	if proj.Workloads[0].PodExtras["serviceAccountName"] != "existing" {
+		t.Fatal("service account lost")
+	}
+	for _, value := range []string{"-1", "4294967297", "1.5"} {
+		if err := os.WriteFile(path, []byte(strings.Replace(manifest, "replicas: 1", "replicas: "+value, 1)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Parse(dir, "test"); err == nil {
+			t.Fatalf("invalid replica count accepted: %s", value)
+		}
 	}
 }

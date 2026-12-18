@@ -1,13 +1,14 @@
 package audit
 
 import (
-	"github.com/KADHIRAVANEG/helmify/internal/generator"
-	"github.com/KADHIRAVANEG/helmify/internal/model"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/KADHIRAVANEG/helmify/internal/generator"
+	"github.com/KADHIRAVANEG/helmify/internal/model"
 )
 
 func TestRun_UnhardenedManifests(t *testing.T) {
@@ -176,5 +177,98 @@ func TestRun_HardenedRawPod(t *testing.T) {
 	}
 	if report.Failed != 0 || report.Passed != 7 {
 		t.Fatalf("hardened Pod failed: %+v", report)
+	}
+}
+
+func TestRunAdditivePoliciesAndSelectors(t *testing.T) {
+	extra := `---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: extra}
+spec:
+  podSelector: {matchLabels: {app: test}}
+  policyTypes: [Ingress]
+  ingress: [{}]
+`
+	cases := []struct {
+		name, manifest string
+		pass           bool
+	}{
+		{"additive allow all", hardenedPod + isolationPolicy + extra, false},
+		{"unrelated allow all", hardenedPod + isolationPolicy + strings.Replace(extra, "app: test", "app: other", 1), true},
+		{"unrestricted port", hardenedPod + strings.Replace(isolationPolicy, "ingress: []", "ingress: [{ports: [{}]}]", 1), false},
+		{"broad CIDR", hardenedPod + strings.Replace(isolationPolicy, "ingress: []", `ingress: [{from: [{ipBlock: {cidr: "0.0.0.0/0"}}]}]`, 1), false},
+		{"empty selectors", hardenedPod + strings.Replace(isolationPolicy, "ingress: []", `ingress: [{from: [{namespaceSelector: {matchLabels: {}, matchExpressions: []}}]}]`, 1), false},
+		{"matching expression", hardenedPod + strings.Replace(isolationPolicy, "podSelector: {matchLabels: {app: test}}", "podSelector: {matchExpressions: [{key: app, operator: In, values: [test]}]}", 1), true},
+		{"nonmatching expression", hardenedPod + strings.Replace(isolationPolicy, "podSelector: {matchLabels: {app: test}}", "podSelector: {matchExpressions: [{key: app, operator: In, values: [other]}]}", 1), false},
+		{"explicit default namespace", hardenedPod + strings.Replace(isolationPolicy, "metadata: {name: isolate}", "metadata: {name: isolate, namespace: default}", 1), true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "input.yaml"), []byte(tc.manifest), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			report, err := Run(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if (report.Failed == 0) != tc.pass {
+				t.Fatalf("unexpected audit: %+v", report.Findings)
+			}
+		})
+	}
+	// Separate policies for each direction must combine into isolation.
+	ingress := strings.Replace(isolationPolicy, "policyTypes: [Ingress, Egress]", "policyTypes: [Ingress]", 1)
+	egress := strings.Replace(strings.Replace(isolationPolicy, "name: isolate", "name: egress", 1), "policyTypes: [Ingress, Egress]", "policyTypes: [Egress]", 1)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "input.yaml"), []byte(hardenedPod+ingress+egress), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	report, err := Run(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Failed != 0 {
+		t.Fatal("separate direction policies incorrectly failed")
+	}
+}
+
+func TestRunEffectiveSecurityAndQuantities(t *testing.T) {
+	for name, manifest := range map[string]string{
+		"pod root UID":       strings.Replace(hardenedPod, "runAsNonRoot: true", "runAsNonRoot: true\n    runAsUser: 0", 1),
+		"hostPath":           hardenedPod + "  volumes:\n    - name: host\n      hostPath: {path: /}\n",
+		"bad CPU":            strings.Replace(hardenedPod, "cpu: 100m", "cpu: nonsense", 1),
+		"zero memory":        strings.Replace(hardenedPod, "memory: 128Mi", "memory: 0", 1),
+		"request over limit": strings.Replace(hardenedPod, "cpu: 100m", "cpu: 1000m", 1),
+		"negative quantity":  strings.Replace(hardenedPod, "cpu: 100m", "cpu: -100m", 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "input.yaml"), []byte(manifest+isolationPolicy), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			report, err := Run(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if report.Failed == 0 {
+				t.Fatal("unsafe effective configuration passed")
+			}
+		})
+	}
+	// Container settings validly override missing pod-level settings.
+	manifest := strings.Replace(hardenedPod, "    runAsNonRoot: true\n    seccompProfile: {type: RuntimeDefault}\n", "", 1)
+	manifest = strings.Replace(manifest, "        allowPrivilegeEscalation: false", "        runAsNonRoot: true\n        seccompProfile: {type: RuntimeDefault}\n        allowPrivilegeEscalation: false", 1)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "input.yaml"), []byte(manifest+isolationPolicy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	report, err := Run(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Failed != 0 {
+		t.Fatalf("valid effective context failed: %+v", report.Findings)
 	}
 }

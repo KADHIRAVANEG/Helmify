@@ -3,14 +3,14 @@
 package yaml
 
 import (
-	"errors"
 	"fmt"
-	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/KADHIRAVANEG/helmify/internal/model"
+	"github.com/KADHIRAVANEG/helmify/internal/safeio"
 	goyaml "gopkg.in/yaml.v3"
 )
 
@@ -25,8 +25,9 @@ type rawDoc struct {
 }
 
 type rawMetadata struct {
-	Name   string            `yaml:"name"`
-	Labels map[string]string `yaml:"labels"`
+	Name        string            `yaml:"name"`
+	Labels      map[string]string `yaml:"labels"`
+	Annotations map[string]string `yaml:"annotations"`
 }
 
 // Parse walks inputDir, reads every *.yaml/*.yml file (supporting
@@ -34,11 +35,20 @@ type rawMetadata struct {
 func Parse(inputDir string, projectName string) (*model.Project, error) {
 	proj := &model.Project{Name: projectName}
 
-	entries, err := os.ReadDir(inputDir)
+	root, err := os.OpenRoot(inputDir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+	entries, err := fs.ReadDir(root.FS(), ".")
 	if err != nil {
 		return nil, fmt.Errorf("reading input dir %q: %w", inputDir, err)
 	}
 
+	total := 0
+	if len(entries) > safeio.MaxDocuments {
+		return nil, fmt.Errorf("too many input files")
+	}
 	for _, e := range entries {
 		if e.IsDir() {
 			continue
@@ -48,10 +58,18 @@ func Parse(inputDir string, projectName string) (*model.Project, error) {
 			continue
 		}
 
-		path := filepath.Join(inputDir, e.Name())
-		if err := parseFile(path, proj); err != nil {
-			return nil, fmt.Errorf("parsing %s: %w", path, err)
+		raw, err := safeio.Read(root, e.Name())
+		if err != nil {
+			return nil, err
 		}
+		total += len(raw)
+		if total > safeio.MaxTotalBytes {
+			return nil, fmt.Errorf("input exceeds total byte limit")
+		}
+		if err := parseBytes(raw, proj); err != nil {
+			return nil, fmt.Errorf("parsing %s: %w", e.Name(), err)
+		}
+
 	}
 
 	if len(proj.Workloads) == 0 && len(proj.CronJobs) == 0 {
@@ -61,27 +79,22 @@ func Parse(inputDir string, projectName string) (*model.Project, error) {
 	return proj, nil
 }
 
-func parseFile(path string, proj *model.Project) error {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
-
-	dec := goyaml.NewDecoder(strings.NewReader(string(raw)))
-	for {
+func parseBytes(raw []byte, proj *model.Project) error {
+	return safeio.DecodeYAML(raw, func(n *goyaml.Node) error {
 		var doc rawDoc
-		if err := dec.Decode(&doc); err != nil {
-			if errors.Is(err, io.EOF) {
-				break
-			}
+		if err := n.Decode(&doc); err != nil {
 			return err
 		}
 		if doc.Kind == "" {
-			continue
+			return nil
 		}
+		if err := validateRaw(doc); err != nil {
+			return fmt.Errorf("%s/%s: %w", doc.Kind, doc.Metadata.Name, err)
+		}
+		warnLosses(doc)
 		applyDoc(doc, proj)
-	}
-	return nil
+		return nil
+	})
 }
 
 func applyDoc(doc rawDoc, proj *model.Project) {
@@ -99,8 +112,11 @@ func applyDoc(doc rawDoc, proj *model.Project) {
 		proj.Ingresses = append(proj.Ingresses, ingressFromRaw(doc))
 	case "CronJob":
 		proj.CronJobs = append(proj.CronJobs, cronJobFromRaw(doc))
+
 	case "Secret":
 		fmt.Fprintf(os.Stderr, "warning: skipping Secret %q (manage secrets via ExternalSecrets/SealedSecrets rather than plain Helm templates)\n", doc.Metadata.Name)
+	default:
+		fmt.Fprintf(os.Stderr, "warning: skipping unsupported resource kind %q\n", doc.Kind)
 	}
 }
 
@@ -118,6 +134,7 @@ func cronJobFromRaw(doc rawDoc) model.CronJob {
 	jobSpec, _ := jobTmpl["spec"].(map[string]any)
 	podTmpl, _ := jobSpec["template"].(map[string]any)
 	podSpec, _ := podTmpl["spec"].(map[string]any)
+	cj.PodExtras = extractPodExtras(podSpec)
 	containers, _ := podSpec["containers"].([]any)
 
 	if len(containers) > 0 {
@@ -149,6 +166,18 @@ func workloadFromRaw(doc rawDoc) model.Workload {
 
 	tmplSpec, _ := doc.Spec["template"].(map[string]any)
 	podSpec, _ := tmplSpec["spec"].(map[string]any)
+	podMeta, _ := tmplSpec["metadata"].(map[string]any)
+	if labels, ok := podMeta["labels"].(map[string]any); ok {
+		w.PodLabels = make(map[string]string)
+		for key, value := range labels {
+			w.PodLabels[key] = fmt.Sprint(value)
+		}
+	}
+	if doc.Kind == "StatefulSet" {
+		w.ServiceName, _ = doc.Spec["serviceName"].(string)
+		w.VolumeClaimTemplates, _ = doc.Spec["volumeClaimTemplates"].([]any)
+	}
+	w.PodExtras = extractPodExtras(podSpec)
 	containers, _ := podSpec["containers"].([]any)
 
 	if len(containers) > 0 {
@@ -164,8 +193,14 @@ func workloadFromRaw(doc rawDoc) model.Workload {
 	return w
 }
 
+//nolint:gocyclo // Explicit per-field validation and conversion branches are regression-tested together.
 func containerFromRaw(c map[string]any) model.Container {
-	cont := model.Container{}
+	cont := model.Container{Extras: make(map[string]any)}
+	for _, key := range []string{"volumeMounts", "volumeDevices"} {
+		if value, exists := c[key]; exists {
+			cont.Extras[key] = value
+		}
+	}
 
 	if name, ok := c["name"].(string); ok {
 		cont.Name = name
@@ -230,19 +265,19 @@ func containerFromRaw(c map[string]any) model.Container {
 
 	if resMap, ok := c["resources"].(map[string]any); ok {
 		if reqs, ok := resMap["requests"].(map[string]any); ok {
-			if cpu, ok := reqs["cpu"].(string); ok {
-				cont.Resources.RequestsCPU = cpu
+			if value, ok := reqs["cpu"]; ok {
+				cont.Resources.RequestsCPU = fmt.Sprint(value)
 			}
-			if mem, ok := reqs["memory"].(string); ok {
-				cont.Resources.RequestsMemory = mem
+			if value, ok := reqs["memory"]; ok {
+				cont.Resources.RequestsMemory = fmt.Sprint(value)
 			}
 		}
 		if lims, ok := resMap["limits"].(map[string]any); ok {
-			if cpu, ok := lims["cpu"].(string); ok {
-				cont.Resources.LimitsCPU = cpu
+			if value, ok := lims["cpu"]; ok {
+				cont.Resources.LimitsCPU = fmt.Sprint(value)
 			}
-			if mem, ok := lims["memory"].(string); ok {
-				cont.Resources.LimitsMemory = mem
+			if value, ok := lims["memory"]; ok {
+				cont.Resources.LimitsMemory = fmt.Sprint(value)
 			}
 		}
 	}
@@ -272,9 +307,33 @@ func serviceFromRaw(doc rawDoc) model.Service {
 			svc.Protocol = "TCP"
 		}
 	}
+	svc.Headless = doc.Spec["clusterIP"] == "None"
+	if selector, ok := doc.Spec["selector"].(map[string]any); ok {
+		svc.Selector = make(map[string]string)
+		for key, value := range selector {
+			svc.Selector[key] = fmt.Sprint(value)
+		}
+	}
+	if ports, ok := doc.Spec["ports"].([]any); ok {
+		for _, item := range ports {
+			raw, _ := item.(map[string]any)
+			port, _ := model.ToInt32(raw["port"])
+			target := raw["targetPort"]
+			if target == nil {
+				target = port
+			}
+			protocol, _ := raw["protocol"].(string)
+			if protocol == "" {
+				protocol = "TCP"
+			}
+			name, _ := raw["name"].(string)
+			svc.Ports = append(svc.Ports, model.ServicePort{Name: name, Port: port, TargetPort: target, Protocol: protocol})
+		}
+	}
 	return svc
 }
 
+//nolint:gocyclo // Explicit per-field validation and conversion branches are regression-tested together.
 func ingressFromRaw(doc rawDoc) model.Ingress {
 	ing := model.Ingress{Name: doc.Metadata.Name}
 	if class, ok := doc.Spec["ingressClassName"].(string); ok {
@@ -313,4 +372,171 @@ func ingressFromRaw(doc rawDoc) model.Ingress {
 		ing.Port = 80
 	}
 	return ing
+}
+
+//nolint:gocyclo // Explicit per-field validation and conversion branches are regression-tested together.
+func validateRaw(doc rawDoc) error {
+	if doc.Metadata.Name == "" {
+		return fmt.Errorf("metadata.name is required")
+	}
+	if doc.Kind == "Service" {
+		if typ, _ := doc.Spec["type"].(string); typ == "ExternalName" {
+			return fmt.Errorf("ExternalName Services are not supported")
+		}
+		if selector, ok := doc.Spec["selector"].(map[string]any); !ok || len(selector) == 0 {
+			return fmt.Errorf("service requires a nonempty selector; selectorless Services are unsupported")
+		}
+	}
+	if doc.Kind == "Deployment" || doc.Kind == "StatefulSet" || doc.Kind == "DaemonSet" || doc.Kind == "CronJob" {
+		if value, exists := doc.Spec["replicas"]; exists {
+			if n, ok := model.ToInt32(value); !ok || n < 0 {
+				return fmt.Errorf("invalid replicas")
+			}
+		}
+		spec := doc.Spec
+		if doc.Kind == "CronJob" {
+			schedule, _ := spec["schedule"].(string)
+			if strings.TrimSpace(schedule) == "" {
+				return fmt.Errorf("schedule is required")
+			}
+			job, _ := spec["jobTemplate"].(map[string]any)
+			spec, _ = job["spec"].(map[string]any)
+		}
+		tmpl, _ := spec["template"].(map[string]any)
+		pod, _ := tmpl["spec"].(map[string]any)
+		containers, _ := pod["containers"].([]any)
+		if len(containers) == 0 {
+			return fmt.Errorf("at least one container is required")
+		}
+		seen := make(map[string]bool)
+		for _, item := range containers {
+			c, ok := item.(map[string]any)
+			if !ok {
+				return fmt.Errorf("invalid container")
+			}
+			name, _ := c["name"].(string)
+			image, _ := c["image"].(string)
+			if name == "" || image == "" || seen[name] {
+				return fmt.Errorf("container requires a unique name and image")
+			}
+			seen[name] = true
+			ports, _ := c["ports"].([]any)
+			for _, item := range ports {
+				port, _ := item.(map[string]any)
+				n, ok := model.ToInt32(port["containerPort"])
+				if !ok || n < 1 || n > 65535 {
+					return fmt.Errorf("invalid containerPort")
+				}
+			}
+			if resources, ok := c["resources"].(map[string]any); ok {
+				requests, _ := resources["requests"].(map[string]any)
+				limits, _ := resources["limits"].(map[string]any)
+				if err := model.ValidResources(requests, limits, false); err != nil {
+					return err
+				}
+			}
+		}
+		if doc.Kind == "StatefulSet" {
+			if name, _ := doc.Spec["serviceName"].(string); name == "" {
+				return fmt.Errorf("StatefulSet serviceName is required")
+			}
+		}
+	}
+	return nil
+}
+
+// Warn about every field discarded by the deliberately small conversion model.
+// Only paths are logged, never source values (which may contain credentials).
+//
+//nolint:gocyclo // Explicit per-field validation and conversion branches are regression-tested together.
+func warnLosses(doc rawDoc) {
+	warn := func(path string) {
+		fmt.Fprintf(os.Stderr, "warning: %s/%s: %s is not preserved by conversion\n", doc.Kind, doc.Metadata.Name, path)
+	}
+	if len(doc.Metadata.Annotations) > 0 {
+		warn("metadata.annotations")
+	}
+	if doc.Kind == "Service" {
+		for key := range doc.Spec {
+			switch key {
+			case "type", "selector", "ports", "clusterIP":
+			default:
+				warn("spec." + key)
+			}
+		}
+	}
+	if doc.Kind == "Ingress" {
+		for key := range doc.Spec {
+			if key != "rules" && key != "ingressClassName" {
+				warn("spec." + key)
+			}
+		}
+		rules, _ := doc.Spec["rules"].([]any)
+		if len(rules) > 1 {
+			warn("spec.rules[1:]")
+		}
+		if len(rules) > 0 {
+			rule, _ := rules[0].(map[string]any)
+			http, _ := rule["http"].(map[string]any)
+			paths, _ := http["paths"].([]any)
+			if len(paths) > 1 {
+				warn("spec.rules[0].http.paths[1:]")
+			}
+		}
+		return
+	}
+	switch doc.Kind {
+	case "Deployment", "StatefulSet", "DaemonSet", "CronJob":
+	default:
+		return
+	}
+	spec := doc.Spec
+	for key := range spec {
+		switch key {
+		case "replicas", "selector", "template", "schedule", "jobTemplate", "serviceName", "volumeClaimTemplates":
+		default:
+			warn("spec." + key)
+		}
+	}
+	if doc.Kind == "CronJob" {
+		jt, _ := spec["jobTemplate"].(map[string]any)
+		spec, _ = jt["spec"].(map[string]any)
+	}
+	tmpl, _ := spec["template"].(map[string]any)
+	meta, _ := tmpl["metadata"].(map[string]any)
+	if _, exists := meta["annotations"]; exists {
+		warn("pod metadata.annotations")
+	}
+	pod, _ := tmpl["spec"].(map[string]any)
+	if _, exists := pod["automountServiceAccountToken"]; exists {
+		warn("pod spec.automountServiceAccountToken (generated workloads disable token mounting)")
+	}
+
+	containers, _ := pod["containers"].([]any)
+	for _, item := range containers {
+		c, _ := item.(map[string]any)
+		for key := range c {
+			switch key {
+			case "name", "image", "env", "ports", "resources", "command", "args":
+			case "volumeMounts", "volumeDevices":
+				if doc.Kind != "StatefulSet" {
+					warn("container." + key + " (source volume relationship may be lost)")
+				}
+			default:
+				warn("container." + key)
+			}
+		}
+	}
+}
+
+func extractPodExtras(pod map[string]any) map[string]any {
+	extras := make(map[string]any)
+	for key, value := range pod {
+		switch key {
+		case "containers", "restartPolicy", "automountServiceAccountToken":
+		default:
+			extras[key] = value
+		}
+	}
+	return extras
 }

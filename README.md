@@ -141,6 +141,13 @@ helmify/
 
 ## Development
 
+Requires Go 1.25 or newer and Helm for chart rendering/auditing. Generation
+rejects unsafe or oversized inputs and reports unsupported conversion fields.
+See [security checks and conversion limits](docs/SECURITY-CHECKS.md) and the
+[project TODO](TODO.md) for details. Regenerating into an edited chart directory
+fails rather than overwriting manual changes; generate into a fresh directory
+when comparing an older chart.
+
 ```bash
 make build      # compile ./bin/helmify
 make examples   # regenerate + lint all example charts (smoke test)

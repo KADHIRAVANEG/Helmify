@@ -69,8 +69,8 @@ func TestGenerate_DoesNotFollowOutputSymlinks(t *testing.T) {
 	if err := os.Symlink(victim, filepath.Join(chart, "values.yaml")); err != nil {
 		t.Skipf("symlinks unavailable: %v", err)
 	}
-	if err := Generate(testProject(), Options{OutputDir: chart}); err != nil {
-		t.Fatal(err)
+	if err := Generate(testProject(), Options{OutputDir: chart}); err == nil {
+		t.Fatal("symlink output accepted")
 	}
 	content, err := os.ReadFile(victim)
 	if err != nil {
@@ -90,6 +90,7 @@ func TestGenerate_DoesNotFollowOutputSymlinks(t *testing.T) {
 	}
 }
 
+//nolint:gocyclo // Regression scenario checks related output invariants together.
 func TestGenerate_PreservesHelmExpressionsAsData(t *testing.T) {
 	if _, err := exec.LookPath("helm"); err != nil {
 		t.Skip("helm required for render regression")

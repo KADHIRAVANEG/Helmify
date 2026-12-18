@@ -8,6 +8,9 @@ import (
 // SplitImage splits "repo/image:tag" into ("repo/image", "tag").
 // Defaults tag to "latest" when none is present.
 func SplitImage(image string) (string, string) {
+	if strings.Contains(image, "@") {
+		return image, ""
+	}
 	if image == "" {
 		return "", "latest"
 	}
@@ -38,6 +41,8 @@ func SanitizeName(name string) string {
 // ToInt32 converts common YAML numeric types to int32.
 func ToInt32(v any) (int32, bool) {
 	switch n := v.(type) {
+	case int32:
+		return n, true
 	case int:
 		if n < math.MinInt32 || n > math.MaxInt32 {
 			return 0, false

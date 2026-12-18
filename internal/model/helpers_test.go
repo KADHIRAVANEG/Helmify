@@ -95,7 +95,7 @@ func TestSanitizeName_RemovesPathAndTemplateCharacters(t *testing.T) {
 	for _, input := range []string{"../../../../escaped", `a\b`, "{{ print 1 }}", "name\nkey: value"} {
 		name := SanitizeName(input)
 		for _, char := range name {
-			if !(char >= 'a' && char <= 'z' || char >= '0' && char <= '9' || char == '-') {
+			if (char < 'a' || char > 'z') && (char < '0' || char > '9') && char != '-' {
 				t.Fatalf("unsafe character in %q", name)
 			}
 		}

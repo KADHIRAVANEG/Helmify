@@ -45,6 +45,7 @@ func TestGenerate_CronJobOnlyDoesNotPanic(t *testing.T) {
 	}
 }
 
+//nolint:gocyclo // Regression scenario checks related output invariants together.
 func TestGenerate_ServiceSelectorAndNetworkPolicy(t *testing.T) {
 	out := t.TempDir()
 	proj := &model.Project{
@@ -117,7 +118,7 @@ func TestGenerate_ServiceSelectorAndNetworkPolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	np := string(npBytes)
-	if !strings.Contains(np, "ingress: []") || !strings.Contains(np, "namespaceSelector: {}") {
+	if !strings.Contains(np, "ingress: []") || !strings.Contains(np, "k8s-app: kube-dns") {
 		t.Errorf("expected default-deny ingress and namespaceSelector DNS egress, got:\n%s", np)
 	}
 
@@ -126,7 +127,7 @@ func TestGenerate_ServiceSelectorAndNetworkPolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	ing := string(ingBytes)
-	if !strings.Contains(ing, `ingressClassName: "nginx"`) || !strings.Contains(ing, "-api-server") {
+	if !strings.Contains(ing, `ingressClassName: "nginx"`) || !strings.Contains(ing, `"api-server"`) {
 		t.Errorf("unexpected ingress template:\n%s", ing)
 	}
 

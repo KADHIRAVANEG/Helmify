@@ -16,7 +16,7 @@ var auditCmd = &cobra.Command{
 	Use:   "audit",
 	Short: "Audit Kubernetes manifests or a Helm chart for CIS security controls",
 	Long:  `Inspect a directory of Kubernetes YAML manifests or a generated Helm chart against CIS-aligned security controls.`,
-	RunE: func(cmd *cobra.Command, args []string) error {
+	RunE: func(_ *cobra.Command, _ []string) error {
 		if auditInput == "" {
 			return fmt.Errorf("--input is required")
 		}
