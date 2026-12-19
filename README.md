@@ -4,6 +4,16 @@
 
 > Turn what you already have into a Helm chart you'd actually ship.
 
+## Demo video
+
+Click the preview to watch the real, captioned demonstration.
+
+<p align="center">
+  <a href="docs/media/helmify-sec-demo.mp4">
+    <img src="docs/media/helmify-sec-demo.gif" alt="Hardened Helm chart generation video preview" width="920">
+  </a>
+</p>
+
 ---
 
 ## Status: v1.0
