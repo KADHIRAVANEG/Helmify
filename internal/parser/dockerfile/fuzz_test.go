@@ -7,7 +7,7 @@ import (
 )
 
 func FuzzExecCommand(f *testing.F) {
-	for _, input := range []string{`["echo","a,b",""]`, `["say","a\"b"]`, `echo hello`, `["bad",]`, `[]`} {
+	for _, input := range []string{`["echo","a,b",""]`, `["say","a\"b"]`, `echo hello`, `["bad",]`, `[]`, "\v[]"} {
 		f.Add(input)
 	}
 	f.Fuzz(func(t *testing.T, input string) {
@@ -19,7 +19,7 @@ func FuzzExecCommand(f *testing.F) {
 			return
 		}
 		var expected []string
-		if err := json.Unmarshal([]byte(input), &expected); err != nil {
+		if err := json.Unmarshal([]byte(strings.TrimSpace(input)), &expected); err != nil {
 			t.Fatal("invalid exec JSON accepted")
 		}
 		actual := append(command, args...)
