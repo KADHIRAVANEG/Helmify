@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/KADHIRAVANEG/helmify/internal/testutil"
+
 	"github.com/KADHIRAVANEG/helmify/internal/model"
 	goyaml "gopkg.in/yaml.v3"
 )
@@ -92,9 +94,7 @@ func TestGenerate_DoesNotFollowOutputSymlinks(t *testing.T) {
 
 //nolint:gocyclo // Regression scenario checks related output invariants together.
 func TestGenerate_PreservesHelmExpressionsAsData(t *testing.T) {
-	if _, err := exec.LookPath("helm"); err != nil {
-		t.Skip("helm required for render regression")
-	}
+	testutil.RequireHelm(t)
 	dir := t.TempDir()
 	payload := "{{ print 7331 }}"
 	proj := testProject()

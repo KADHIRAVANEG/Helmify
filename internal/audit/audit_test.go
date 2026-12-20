@@ -2,10 +2,11 @@ package audit
 
 import (
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/KADHIRAVANEG/helmify/internal/testutil"
 
 	"github.com/KADHIRAVANEG/helmify/internal/generator"
 	"github.com/KADHIRAVANEG/helmify/internal/model"
@@ -38,9 +39,7 @@ spec:
 }
 
 func TestRun_HardenedHelmChart(t *testing.T) {
-	if _, err := exec.LookPath("helm"); err != nil {
-		t.Skip("helm required for chart audit integration test")
-	}
+	testutil.RequireHelm(t)
 	dir := t.TempDir()
 	proj := &model.Project{Name: "audit-test", Workloads: []model.Workload{{Kind: "Deployment", Name: "web", Replicas: 1, Container: model.Container{Name: "web", Image: "nginx", Tag: "1.27"}}}}
 	if err := generator.Generate(proj, generator.Options{OutputDir: dir, Secure: true}); err != nil {
@@ -134,9 +133,7 @@ func TestRun_FailsClosed(t *testing.T) {
 }
 
 func TestRun_RendersEffectiveHelmValues(t *testing.T) {
-	if _, err := exec.LookPath("helm"); err != nil {
-		t.Skip("helm required")
-	}
+	testutil.RequireHelm(t)
 	dir := t.TempDir()
 	if err := os.Mkdir(filepath.Join(dir, "templates"), 0o700); err != nil {
 		t.Fatal(err)

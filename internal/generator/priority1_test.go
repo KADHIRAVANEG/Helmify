@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/KADHIRAVANEG/helmify/internal/testutil"
+
 	"github.com/KADHIRAVANEG/helmify/internal/model"
 	yamlparser "github.com/KADHIRAVANEG/helmify/internal/parser/yaml"
 	"gopkg.in/yaml.v3"
@@ -16,12 +18,7 @@ import (
 
 func renderDocs(t *testing.T, dir string, flags ...string) []map[string]any {
 	t.Helper()
-	if _, err := exec.LookPath("helm"); err != nil {
-		if os.Getenv("CI") != "" {
-			t.Fatal("Helm required in CI")
-		}
-		t.Skip("Helm required")
-	}
+	testutil.RequireHelm(t)
 	args := append([]string{"template", "test", dir}, flags...)
 	raw, err := exec.Command("helm", args...).Output()
 	if err != nil {
@@ -249,9 +246,7 @@ func TestRejectsOversizedRenderedNames(t *testing.T) {
 	if err := Generate(proj, Options{OutputDir: dir}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := exec.LookPath("helm"); err != nil {
-		t.Skip("Helm required")
-	}
+	testutil.RequireHelm(t)
 	if out, err := exec.Command("helm", "template", "long-release", dir).CombinedOutput(); err == nil || !strings.Contains(string(out), "exceeds 63") {
 		t.Fatalf("oversized generated name accepted: %v %s", err, out)
 	}

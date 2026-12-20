@@ -1,6 +1,6 @@
 # helmify
 
-**helmify** is a CLI tool that generates production-ready Helm charts from existing project artifacts — raw Kubernetes YAML manifests, `docker-compose.yml` files, or even a bare `Dockerfile`. An optional `--secure` mode layers in CIS-aligned security hardening defaults (non-root contexts, default-deny NetworkPolicies, resource limits), and `--lint` runs `helm lint` on the result automatically.
+**helmify** is a CLI tool that generates Helm chart scaffolds from existing project artifacts — raw Kubernetes YAML manifests, `docker-compose.yml` files, or even a bare `Dockerfile`. An optional `--secure` mode layers in CIS-aligned security hardening defaults (non-root contexts, default-deny NetworkPolicies, resource limits), and `--lint` runs `helm lint` on the result automatically.
 
 > Turn what you already have into a Helm chart you'd actually ship.
 
@@ -28,6 +28,21 @@ All three input modes are implemented, tested, and pass `helm lint` clean:
 | `--secure` CIS hardening | ✅ |
 | Auto-generated chart README | ✅ |
 | `--lint` (runs `helm lint` automatically) | ✅ |
+
+## Quality checks
+
+The test suite exercises the CLI from input to rendered chart and strict audit,
+including regeneration and protection of manual edits. CI includes native Linux,
+macOS and Windows jobs, bounded fuzzing, and strict Kubernetes schema validation.
+
+```sh
+make check
+make fuzz FUZZTIME=5s
+```
+
+See [contributing](CONTRIBUTING.md) for the development workflow and
+[security policy](SECURITY.md) for reporting issues. Generated charts still need
+review of the [conversion limits](docs/SECURITY-CHECKS.md) before deployment.
 
 ## Why
 

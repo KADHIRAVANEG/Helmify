@@ -36,3 +36,21 @@ examples: build
 install: build
 	cp $(OUT) $(GOPATH)/bin/$(BINARY) 2>/dev/null || cp $(OUT) $(HOME)/go/bin/$(BINARY)
 	@echo "Installed to $$(command -v $(BINARY) || echo '$$GOPATH/bin - make sure it is on your PATH')"
+
+# Bounded mutation testing; override FUZZTIME=30s for longer local sessions.
+FUZZTIME ?= 5s
+.PHONY: check fuzz
+check:
+	go test -race -timeout 10m ./...
+	go vet ./...
+	go build ./...
+	go mod verify
+
+fuzz:
+	go test ./internal/model -run '^$$' -fuzz '^FuzzSanitizeName$$' -fuzztime=$(FUZZTIME) -parallel=2
+	go test ./internal/model -run '^$$' -fuzz '^FuzzToInt32$$' -fuzztime=$(FUZZTIME) -parallel=2
+	go test ./internal/parser/compose -run '^$$' -fuzz '^FuzzPortBinding$$' -fuzztime=$(FUZZTIME) -parallel=2
+	go test ./internal/safeio -run '^$$' -fuzz '^FuzzDecodeYAML$$' -fuzztime=$(FUZZTIME) -parallel=2
+	go test ./internal/audit -run '^$$' -fuzz '^FuzzDecodeManifests$$' -fuzztime=$(FUZZTIME) -parallel=2
+	go test ./internal/parser/yaml -run '^$$' -fuzz '^FuzzParseManifests$$' -fuzztime=$(FUZZTIME) -parallel=2
+	go test ./internal/parser/dockerfile -run '^$$' -fuzz '^FuzzExecCommand$$' -fuzztime=$(FUZZTIME) -parallel=2

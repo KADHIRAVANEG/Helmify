@@ -57,13 +57,17 @@ roadmap features were added.
 
 ## Priority 2 — Tests and CI reliability
 
-- [ ] Run rendered-manifest schema validation in CI in addition to `helm lint`; lint alone does not validate all Kubernetes behavior.
+End-to-end CLI regression tests and native Linux/macOS/Windows CI jobs are now
+configured. Native platform results must be checked in GitHub Actions; local
+cross-compilation does not establish native filesystem compatibility.
+
+- [x] Run rendered-manifest schema validation in CI in addition to `helm lint`; lint alone does not validate all Kubernetes behavior.
 - [ ] Add integration coverage for all supported workload kinds, multiple containers, secret references, TLS, protocols, and the remaining conversion cases above.
-- [ ] Add bounded Go fuzz tests for parsers, name normalization, numeric conversion, and audit decoding; retain discovered failures as regression fixtures.
-- [ ] Ensure security integration tests cannot silently skip in CI when Helm is unavailable.
+- [x] Add bounded Go fuzz tests for parsers, name normalization, numeric conversion, and audit decoding; retain discovered failures as regression fixtures.
+- [x] Ensure security integration tests cannot silently skip in CI when Helm is unavailable.
 - [x] Use a supported Go toolchain in CI; the workflow now selects stable Go and the module requires Go 1.25 for directory-scoped filesystem APIs.
 - [ ] Pin compatible Helm and golangci-lint versions; verify the lint configuration matches the installed linter's major version.
-- [ ] Pin third-party Actions to reviewed commit SHAs and set minimal workflow token permissions.
+- [x] Pin third-party Actions to reviewed commit SHAs and set minimal workflow token permissions.
 - [ ] Add automated dependency-update PRs and secret scanning; verify alerts before treating them as vulnerabilities.
 - [ ] Verify releases on Linux, macOS, and Windows, including atomic replacement of existing chart files.
 
@@ -74,7 +78,7 @@ roadmap features were added.
 - [ ] Explain that default-deny ingress needs explicit application allow rules before traffic can reach generated Services.
 - [ ] Warn against storing real credentials in Compose/Dockerfile environment variables or committed Helm values; demonstrate existing secret references.
 - [ ] Add a small reproducible demonstration covering input, generated chart, rendered manifests, and passing/failing audits.
-- [ ] Add a security reporting policy and document which checks run locally versus in GitHub Actions.
+- [x] Add a security reporting policy and document which checks run locally versus in GitHub Actions.
 
 ## Optional — Existing roadmap ideas
 
