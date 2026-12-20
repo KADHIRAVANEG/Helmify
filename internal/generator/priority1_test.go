@@ -273,3 +273,30 @@ func TestSecurePodContextReplacementAndReservedServiceLabels(t *testing.T) {
 		}
 	}
 }
+
+func TestOutputParentAliasPreservesBoundary(t *testing.T) {
+	base := t.TempDir()
+	realParent := filepath.Join(base, "real")
+	if err := os.Mkdir(realParent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(base, "alias")
+	if err := os.Symlink(realParent, alias); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	chart := filepath.Join(alias, "new", "chart")
+	if err := Generate(testProject(), Options{OutputDir: chart}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(realParent, "new", "chart", "Chart.yaml")); err != nil {
+		t.Fatal(err)
+	}
+	// A symlink at the actual output boundary remains forbidden.
+	outputAlias := filepath.Join(alias, "output-alias")
+	if err := os.Symlink(filepath.Join(realParent, "new", "chart"), outputAlias); err != nil {
+		t.Fatal(err)
+	}
+	if err := Generate(testProject(), Options{OutputDir: outputAlias}); err == nil {
+		t.Fatal("symlinked output directory accepted")
+	}
+}

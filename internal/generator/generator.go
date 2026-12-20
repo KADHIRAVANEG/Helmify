@@ -351,12 +351,12 @@ func (files chartFiles) render(path, tmplText string, data any) error {
 //
 //nolint:gocyclo // Explicit per-field validation and conversion branches are regression-tested together.
 func (files chartFiles) commit(output string) error {
-	if err := rejectSymlinkDirs(output); err != nil {
-		return err
-	}
-	abs, err := filepath.Abs(output)
+	abs, err := canonicalOutputPath(output)
 	if err != nil {
 		return err
+	}
+	if inspectErr := rejectSymlinkDirs(abs); inspectErr != nil {
+		return inspectErr
 	}
 	volume := filepath.VolumeName(abs) + string(os.PathSeparator)
 	base, err := os.OpenRoot(volume)
@@ -793,5 +793,31 @@ func normalizeContainer(c *model.Container) {
 		if c.Ports[i].Name == "" {
 			c.Ports[i].Name = fmt.Sprintf("port-%d-%s", c.Ports[i].ContainerPort, strings.ToLower(c.Ports[i].Protocol))
 		}
+	}
+}
+
+// canonicalOutputPath resolves existing parent aliases (notably macOS /var)
+// before pinning directory handles. The output directory itself is deliberately
+// not resolved: descend must still reject a symlink at that boundary.
+func canonicalOutputPath(output string) (string, error) {
+	abs, err := filepath.Abs(output)
+	if err != nil {
+		return "", err
+	}
+	parent := filepath.Dir(abs)
+	suffix := []string{filepath.Base(abs)}
+	for {
+		resolved, resolveErr := filepath.EvalSymlinks(parent)
+		if resolveErr == nil {
+			for i := len(suffix) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, suffix[i])
+			}
+			return resolved, nil
+		}
+		if !os.IsNotExist(resolveErr) || filepath.Dir(parent) == parent {
+			return "", resolveErr
+		}
+		suffix = append(suffix, filepath.Base(parent))
+		parent = filepath.Dir(parent)
 	}
 }

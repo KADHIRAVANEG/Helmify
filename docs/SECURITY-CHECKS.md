@@ -41,6 +41,10 @@ The sole `#nosec G304` in `safeio.ReadFile` identifies the parent directory the
 caller explicitly selected. Descendant reads use `os.Root` instead of unchecked
 path concatenation. Input files must be regular files; symlinks are rejected.
 
+Existing parent-directory aliases (including macOS `/var`) are resolved before
+output handles are pinned. The output directory itself and its `templates/`
+subdirectory still cannot be symlinks.
+
 YAML is limited to 8 MiB per file, 256 documents per file, 64 nesting levels and
 100,000 syntax nodes. Directory scans accept at most 256 files and 32 MiB of
 input. YAML aliases are explicitly unsupported and produce an error. Rendered
