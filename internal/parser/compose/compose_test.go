@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/KADHIRAVANEG/helmify/internal/generator"
 )
 
 //nolint:gocyclo // Regression scenario checks related output invariants together.
@@ -134,5 +136,27 @@ func TestParseReplicaZeroAndNegative(t *testing.T) {
 		if proj.Workloads[0].Replicas != expected {
 			t.Fatal("replica count changed")
 		}
+	}
+}
+
+func TestDuplicatePublishedBindingsShareOneContainerPort(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "compose.yaml")
+	source := "services:\n  app:\n    image: nginx\n    ports:\n      - '8080:80'\n      - '8081:80/tcp'\n      - '8082:80/udp'\n"
+	if err := os.WriteFile(path, []byte(source), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	project, err := Parse(path, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ports := project.Workloads[0].Container.Ports
+	if len(ports) != 2 || len(project.Services[0].Ports) != 2 {
+		t.Fatalf("duplicate container ports: %+v", ports)
+	}
+	if ports[0].Protocol != "TCP" || ports[1].Protocol != "UDP" {
+		t.Fatal("different protocols collapsed")
+	}
+	if err := generator.Generate(project, generator.Options{OutputDir: t.TempDir()}); err != nil {
+		t.Fatalf("valid repeated host bindings must generate a chart: %v", err)
 	}
 }

@@ -94,3 +94,20 @@ func TestRunHelmLint_RequiresHelm(t *testing.T) {
 		t.Fatal("explicit --lint silently skipped without Helm")
 	}
 }
+
+func TestGenerateRejectsMalformedInputBeforeWriting(t *testing.T) {
+	resetFlags()
+	dir := t.TempDir()
+	source := "kind: Deployment\nmetadata: {name: app}\nspec:\n  template:\n    spec:\n      containers:\n        - name: app\n          image: nginx\n          command: [echo, null]\n"
+	if err := os.WriteFile(filepath.Join(dir, "input.yaml"), []byte(source), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "chart")
+	rootCmd.SetArgs([]string{"generate", "--input", dir, "--output", out, "--name", "test"})
+	if err := rootCmd.Execute(); err == nil {
+		t.Fatal("malformed command accepted")
+	}
+	if _, err := os.Stat(out); !os.IsNotExist(err) {
+		t.Fatal("invalid input created output")
+	}
+}

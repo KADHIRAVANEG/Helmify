@@ -420,6 +420,9 @@ func validateRaw(doc rawDoc) error {
 				return fmt.Errorf("container requires a unique name and image")
 			}
 			seen[name] = true
+			if err := validateContainerFields(c); err != nil {
+				return fmt.Errorf("container %q: %w", name, err)
+			}
 			ports, _ := c["ports"].([]any)
 			for _, item := range ports {
 				port, _ := item.(map[string]any)
@@ -539,4 +542,73 @@ func extractPodExtras(pod map[string]any) map[string]any {
 		}
 	}
 	return extras
+}
+
+// Validate consumed field shapes before the lossy intermediate conversion so
+// invalid lists cannot silently turn into omitted configuration.
+func validateContainerFields(container map[string]any) error {
+	for _, field := range []string{"command", "args", "env", "ports"} {
+		raw := container[field]
+		if raw == nil {
+			continue
+		}
+		items, ok := raw.([]any)
+		if !ok {
+			return fmt.Errorf("%s must be a list", field)
+		}
+		if field == "command" || field == "args" {
+			for _, item := range items {
+				if _, ok := item.(string); !ok {
+					return fmt.Errorf("%s entries must be strings", field)
+				}
+			}
+		}
+		if field == "env" {
+			if err := validateEnvEntries(items); err != nil {
+				return err
+			}
+		}
+	}
+	return validateResourceShape(container["resources"])
+}
+
+func validateEnvEntries(items []any) error {
+	for _, item := range items {
+		entry, ok := item.(map[string]any)
+		if !ok {
+			return fmt.Errorf("env entries must be objects")
+		}
+		name, ok := entry["name"].(string)
+		if !ok || name == "" {
+			return fmt.Errorf("env entries require a nonempty string name")
+		}
+		if raw := entry["valueFrom"]; raw != nil {
+			source, ok := raw.(map[string]any)
+			if !ok || len(source) == 0 {
+				return fmt.Errorf("env valueFrom must be a nonempty object")
+			}
+			if value := entry["value"]; value != nil && fmt.Sprint(value) != "" {
+				return fmt.Errorf("env value and valueFrom cannot both be set")
+			}
+		}
+	}
+	return nil
+}
+
+func validateResourceShape(raw any) error {
+	if raw == nil {
+		return nil
+	}
+	resources, ok := raw.(map[string]any)
+	if !ok {
+		return fmt.Errorf("resources must be an object")
+	}
+	for _, field := range []string{"requests", "limits"} {
+		if value := resources[field]; value != nil {
+			if _, ok := value.(map[string]any); !ok {
+				return fmt.Errorf("resources.%s must be an object", field)
+			}
+		}
+	}
+	return nil
 }

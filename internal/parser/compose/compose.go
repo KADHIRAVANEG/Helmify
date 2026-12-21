@@ -125,16 +125,17 @@ func Parse(composePath string, projectName string) (*model.Project, error) {
 		container.Command, container.Args = parseCommand(svc.Command)
 		container.Resources = parseResources(svc.Deploy.Resources)
 
+		exposed := make(map[model.Port]bool)
 		for _, p := range svc.Ports {
 			containerPort, _, proto, ok := parsePortDetails(p)
 			if !ok {
 				return nil, fmt.Errorf("service %q: invalid port %v", name, p)
 			}
-			container.Ports = append(container.Ports, model.Port{
-				Name:          fmt.Sprintf("port-%d-%s", containerPort, strings.ToLower(proto)),
-				ContainerPort: containerPort,
-				Protocol:      proto,
-			})
+			port := model.Port{Name: fmt.Sprintf("port-%d-%s", containerPort, strings.ToLower(proto)), ContainerPort: containerPort, Protocol: proto}
+			if !exposed[port] {
+				container.Ports = append(container.Ports, port)
+				exposed[port] = true
+			}
 		}
 
 		w.Container = container

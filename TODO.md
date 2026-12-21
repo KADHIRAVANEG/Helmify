@@ -57,6 +57,9 @@ roadmap features were added.
 
 ## Follow-up correctness fixes
 
+- [x] Reject malformed Kubernetes command/args/env/ports/resources field shapes before conversion can silently omit them, without logging input values.
+- [x] Collapse duplicate Compose host bindings to unique container port/protocol pairs while retaining separate TCP and UDP entries.
+
 - [x] Deduplicate Dockerfile EXPOSE declarations, including ports inherited from a named build stage, without collapsing TCP and UDP ports.
 - [x] Reject JSON null and other non-string Dockerfile CMD/ENTRYPOINT arguments instead of silently converting null to an empty string.
 - [x] Ignore full-line comments within continued Dockerfile instructions, matching Dockerfile parsing semantics.
