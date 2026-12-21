@@ -7,7 +7,7 @@ import (
 )
 
 func FuzzExecCommand(f *testing.F) {
-	for _, input := range []string{`["echo","a,b",""]`, `["say","a\"b"]`, `echo hello`, `["bad",]`, `[]`, "\v[]"} {
+	for _, input := range []string{`["echo","a,b",""]`, `["say","a\"b"]`, `echo hello`, `["bad",]`, `[]`, "\v[]", `["echo",null]`, `[null]`} {
 		f.Add(input)
 	}
 	f.Fuzz(func(t *testing.T, input string) {

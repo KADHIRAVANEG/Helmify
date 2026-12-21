@@ -55,6 +55,14 @@ roadmap features were added.
 - [x] Test `--rbac` values such as custom service-account names and independently disabled Role/ServiceAccount creation; keep bindings and workload references consistent.
 - [x] Fix retired Flux API versions and the hardcoded chart path; validate generated GitOps manifests. Path/revision configuration flags remain deferred as a feature; review scaffold defaults before applying.
 
+## Follow-up correctness fixes
+
+- [x] Deduplicate Dockerfile EXPOSE declarations, including ports inherited from a named build stage, without collapsing TCP and UDP ports.
+- [x] Reject JSON null and other non-string Dockerfile CMD/ENTRYPOINT arguments instead of silently converting null to an empty string.
+- [x] Ignore full-line comments within continued Dockerfile instructions, matching Dockerfile parsing semantics.
+- [x] Make `make install` respect Go's configured GOBIN/GOPATH rather than attempting a copy into `/bin` when GOPATH is unset.
+- [x] Run the actual pinned static-analysis suite from `make lint`, matching CI.
+
 ## Priority 2 — Tests and CI reliability
 
 End-to-end CLI regression tests and native Linux/macOS/Windows CI jobs are now

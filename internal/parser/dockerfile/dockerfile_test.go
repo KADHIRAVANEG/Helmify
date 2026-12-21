@@ -111,3 +111,49 @@ func TestParseInheritsNamedStage(t *testing.T) {
 		t.Fatalf("stage inheritance broken: %+v", c)
 	}
 }
+
+func TestParseDeduplicatesExposedPortsAcrossStages(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "Dockerfile")
+	source := "FROM alpine AS base\nEXPOSE 80 80/tcp 53/udp\nFROM base\nEXPOSE 80/tcp 53/udp 53/tcp\n"
+	if err := os.WriteFile(path, []byte(source), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	project, err := Parse(path, "app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ports := project.Workloads[0].Container.Ports
+	if len(ports) != 3 || len(project.Services[0].Ports) != 3 {
+		t.Fatalf("EXPOSE declarations must be a set; got %+v", ports)
+	}
+	if ports[1].Protocol != "UDP" || ports[2].Protocol != "TCP" {
+		t.Fatal("protocol-specific ports were collapsed")
+	}
+}
+
+func TestParseExecRejectsNonStringElements(t *testing.T) {
+	for _, input := range []string{`["echo",null]`, `[null]`, `["echo",1]`, `["echo",true]`, `["echo",{}]`, `["echo",[]]`} {
+		if _, _, err := parseExec(input); err == nil {
+			t.Errorf("non-string exec argument accepted: %s", input)
+		}
+	}
+}
+
+func TestParseContinuationComments(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "Dockerfile")
+	source := "FROM alpine\nENV FIRST=one \\\n# continued instructions can contain comment lines\n    SECOND=two\nCMD [\"echo\", \\\n# arguments continue after this comment\n    \"hello\"]\n"
+	if err := os.WriteFile(path, []byte(source), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	project, err := Parse(path, "app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	container := project.Workloads[0].Container
+	if len(container.Env) != 2 || container.Env[1].Value != "two" {
+		t.Fatalf("comment interrupted ENV continuation: %+v", container.Env)
+	}
+	if !reflect.DeepEqual(container.Args, []string{"hello"}) {
+		t.Fatalf("comment interrupted CMD continuation: %q", container.Args)
+	}
+}

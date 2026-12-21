@@ -7,8 +7,8 @@ daemon is required to develop or test the conversion pipeline.
 
 ```sh
 make check
+make lint
 make fuzz FUZZTIME=5s
-go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0 run ./...
 go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
 ```
 
@@ -49,3 +49,20 @@ verify the target commit's GitHub checks, review compatibility changes and
 conversion limitations, update release notes, and test the packaged artifacts
 on their target platforms. Do not assume a green Linux build validates Windows
 filesystem behavior. This contribution workflow does not publish releases.
+
+## Local installation
+
+`make install` delegates to `go install`, which honors `GOBIN`, or uses the first
+configured GOPATH entry's `bin` directory. To keep a test installation isolated:
+
+```sh
+mkdir -p /tmp/helmify-install
+GOBIN=/tmp/helmify-install make install
+/tmp/helmify-install/helmify --help
+```
+
+The Dockerfile converter treats repeated `EXPOSE` declarations as a set of
+port/protocol pairs and removes full-line comments before joining continued
+instructions. Exec-form CMD/ENTRYPOINT arrays require JSON strings; `null` is
+not an empty argument. For these syntax rules, see the
+[Dockerfile reference](https://docs.docker.com/reference/dockerfile/).

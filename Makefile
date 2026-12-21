@@ -19,8 +19,8 @@ vet:
 fmt:
 	gofmt -l -w .
 
-lint: vet
-	@echo "go vet passed. Run 'make examples' to generate + helm-lint the example charts."
+lint:
+	go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0 run ./...
 
 clean:
 	rm -rf bin/ examples/*/output
@@ -33,9 +33,10 @@ examples: build
 	$(OUT) generate --input examples/compose-input/docker-compose.yml --output examples/compose-input/output --secure --lint
 	$(OUT) generate --input examples/dockerfile-input/Dockerfile --output examples/dockerfile-input/output --secure --lint
 
-install: build
-	cp $(OUT) $(GOPATH)/bin/$(BINARY) 2>/dev/null || cp $(OUT) $(HOME)/go/bin/$(BINARY)
-	@echo "Installed to $$(command -v $(BINARY) || echo '$$GOPATH/bin - make sure it is on your PATH')"
+# Respect explicit GOBIN, otherwise the first configured GOPATH entry.
+install:
+	go install $(PKG)
+
 
 # Bounded mutation testing; override FUZZTIME=30s for longer local sessions.
 FUZZTIME ?= 5s

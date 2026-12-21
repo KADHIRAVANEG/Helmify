@@ -44,6 +44,7 @@ func Parse(path string, projectName string) (*model.Project, error) {
 	container := model.Container{Name: projectName}
 
 	var ports []model.Port
+	exposed := make(map[model.Port]bool)
 	var pendingLine strings.Builder
 	var entrypoint, cmdDefault []string
 	seenFrom := false
@@ -61,7 +62,7 @@ func Parse(path string, projectName string) (*model.Project, error) {
 	scanner.Buffer(make([]byte, 4096), 1<<20)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
-		if pendingLine.Len() == 0 && (line == "" || strings.HasPrefix(line, "#")) {
+		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
 		if strings.HasSuffix(line, "\\") {
@@ -112,6 +113,10 @@ func Parse(path string, projectName string) (*model.Project, error) {
 				entrypoint = append([]string(nil), parent.entrypoint...)
 				cmdDefault = append([]string(nil), parent.cmd...)
 			}
+			exposed = make(map[model.Port]bool)
+			for _, port := range ports {
+				exposed[port] = true
+			}
 			stageCmdSet = false
 			stageName = ""
 			if len(fields) == 3 && strings.EqualFold(fields[1], "AS") {
@@ -129,11 +134,11 @@ func Parse(path string, projectName string) (*model.Project, error) {
 					}
 				}
 				if p, err := strconv.ParseInt(tok, 10, 32); err == nil && p > 0 && p <= 65535 {
-					ports = append(ports, model.Port{
-						Name:          fmt.Sprintf("port-%d-%s", p, strings.ToLower(proto)),
-						ContainerPort: int32(p),
-						Protocol:      proto,
-					})
+					port := model.Port{Name: fmt.Sprintf("port-%d-%s", p, strings.ToLower(proto)), ContainerPort: int32(p), Protocol: proto}
+					if !exposed[port] {
+						ports = append(ports, port)
+						exposed[port] = true
+					}
 				} else {
 					return nil, fmt.Errorf("invalid EXPOSE port %q", tok)
 				}
@@ -228,11 +233,8 @@ func Parse(path string, projectName string) (*model.Project, error) {
 	return proj, nil
 }
 
-// splitInstruction splits a Dockerfile line into its instruction keyword
-// and the remainder, handling line continuations being already joined
-// by the caller is NOT done here - v0.3 keeps it simple and expects
-// single-line instructions, which covers the vast majority of real
-// Dockerfiles for EXPOSE/ENV/CMD/ENTRYPOINT/FROM.
+// splitInstruction splits an instruction after Parse joins continuations and
+// removes full-line comments.
 func splitInstruction(line string) (instr string, rest string, ok bool) {
 	pos := strings.IndexAny(line, " \t")
 	if pos < 0 {
@@ -310,16 +312,25 @@ func splitEnvPairs(s string) []string {
 	return tokens
 }
 
-// parseExecForm handles CMD/ENTRYPOINT in either form:
+// parseExec handles CMD/ENTRYPOINT in either form:
 //
 //	CMD ["executable", "arg1", "arg2"]   (exec form, preferred)
 //	CMD command arg1 arg2                (shell form)
 func parseExec(rest string) ([]string, []string, error) {
 	rest = strings.TrimSpace(rest)
 	if strings.HasPrefix(rest, "[") {
-		var parts []string
-		if err := json.Unmarshal([]byte(rest), &parts); err != nil {
+		var elements []json.RawMessage
+		if err := json.Unmarshal([]byte(rest), &elements); err != nil {
 			return nil, nil, fmt.Errorf("invalid exec-form JSON: %w", err)
+		}
+		parts := make([]string, len(elements))
+		for i, element := range elements {
+			if len(element) == 0 || element[0] != '"' {
+				return nil, nil, fmt.Errorf("exec-form arguments must be JSON strings")
+			}
+			if err := json.Unmarshal(element, &parts[i]); err != nil {
+				return nil, nil, err
+			}
 		}
 		if len(parts) == 0 {
 			return nil, nil, nil
