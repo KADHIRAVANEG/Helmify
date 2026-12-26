@@ -12,3 +12,6 @@ examples/*/output/
 .idea/
 .vscode/
 test-chart/
+
+# Python release verification caches
+__pycache__/

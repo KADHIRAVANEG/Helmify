@@ -42,6 +42,12 @@ Follow the existing `fix:`, `test:`, or `docs:` commit style. Avoid unrelated
 formatting changes and never commit credentials, generated example output, or
 machine-specific kubeconfig files.
 
+## Release package checks
+
+Use [release package validation](docs/RELEASE-PACKAGING.md) to build all six
+archives, verify contents/checksums, and smoke-test the extracted native
+executable. Package CI tests the same build artifacts on matching runners.
+
 ## Publishing
 
 Publishing remains a deliberate maintainer step. Before tagging a release,

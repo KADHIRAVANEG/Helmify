@@ -1,39 +1,44 @@
+version: 2
 project_name: helmify
 
 builds:
-  - env:
+  - id: helmify
+    env:
       - CGO_ENABLED=0
-    goos:
-      - linux
-      - windows
-      - darwin
-    goarch:
-      - amd64
-      - arm64
+    goos: [linux, windows, darwin]
+    goarch: [amd64, arm64]
     main: ./cmd/helmify
     binary: helmify
+    flags: [-trimpath]
+    ldflags: [-s -w]
 
 archives:
-  - format: tar.gz
+  - formats: [tar.gz]
     name_template: >-
-      {{ .ProjectName }}_
+      {{ .ProjectName }}_{{ .Version }}_
       {{- title .Os }}_
-      {{- if eq .Arch "amd64" }}x86_64
-      {{- else if eq .Arch "386" }}i386
-      {{- else }}{{ .Arch }}{{ end }}
+      {{- if eq .Arch "amd64" }}x86_64{{- else }}{{ .Arch }}{{- end }}
     format_overrides:
       - goos: windows
-        format: zip
+        formats: [zip]
+    files:
+      - LICENSE
+      - SECURITY.md
+      - src: docs/package/README.md
+        dst: .
+        strip_parent: true
+      - src: docs/SECURITY-CHECKS.md
+        dst: docs
+        strip_parent: true
 
 checksum:
-  name_template: 'checksums.txt'
+  name_template: checksums.txt
+  algorithm: sha256
 
 snapshot:
-  name_template: "{{ incpatch .Version }}-next"
+  version_template: '{{ incpatch .Version }}-snapshot-{{ .ShortCommit }}'
 
 changelog:
   sort: asc
   filters:
-    exclude:
-      - '^docs:'
-      - '^test:'
+    exclude: ['^docs:', '^test:']

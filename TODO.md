@@ -80,7 +80,7 @@ cross-compilation does not establish native filesystem compatibility.
 - [ ] Pin compatible Helm and golangci-lint versions; verify the lint configuration matches the installed linter's major version.
 - [x] Pin third-party Actions to reviewed commit SHAs and set minimal workflow token permissions.
 - [ ] Add automated dependency-update PRs and secret scanning; verify alerts before treating them as vulnerabilities.
-- [ ] Verify releases on Linux, macOS, and Windows, including atomic replacement of existing chart files.
+- [x] Add six-target archive/checksum/header validation and native packaged-executable smoke tests for Linux, macOS and Windows, including regeneration and edited-file protection. See docs/RELEASE-PACKAGING.md for scope and limitations.
 
 ## Priority 2 — Documentation and project demonstration
 
